@@ -14,9 +14,10 @@ fi
 
 LAUNCHER="/usr/local/bin/DaggerConnect"
 LAUNCHER_LINK="/usr/local/bin/DaggerLauncher"
-BINARY_ZIP_URL="https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-free-linux-amd64.zip"
+BINARY_ZIP_URL="${DC_BINARY_ZIP_URL:-https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-free-linux-amd64.zip}"
 OFFLINE_VERSION="v5.0.0"
 DEFAULT_TUNNEL_PORT="2053"
+DEFAULT_TUNNEL_PSK="123"
 SYSCTL_TUNING_FILE="/etc/sysctl.d/99-daggerconnect-tuning.conf"
 
 case "$(uname -m)" in
@@ -189,16 +190,6 @@ service_name_taken_by_system() {
         return 0
     fi
     [ -f "$f" ] && ! grep -qE 'DaggerConnect|DaggerLauncher' "$f"
-}
-
-ask_psk() {
-    while true; do
-        ask_required PSK "$1"
-        case "$PSK" in
-            *\"*|*\\*) warn "The PSK cannot contain double quotes or backslashes." ;;
-            *) break ;;
-        esac
-    done
 }
 
 generate_random_service_name() {
@@ -1027,7 +1018,7 @@ apply_tuning_profile() {
     esac
 
     apply_sysctl_tuning "$profile"
-    ok "Tuning profile selected : ${TUNING_PROFILE} (uncapped bandwidth)"
+    ok "Tuning profile selected : ${TUNING_PROFILE} (no script/OS speed caps)"
 }
 
 ask_tuning_profile() {
@@ -1054,7 +1045,7 @@ ask_tuning_profile() {
 }
 
 tune_network() {
-    info "Bandwidth and speed caps removed; full tuning profile will be applied at the final step."
+    info "OS/script bandwidth caps removed; tuning profile will be applied at the final step."
 }
 
 download_offline_binary() {
@@ -1162,7 +1153,7 @@ update_launcher() {
     hr "Reinstall / Update Offline Binary"
     echo ""
 
-    step "Downloading offline package from GitHub..."
+    step "Downloading offline package..."
     if ! download_offline_binary; then
         error "Download/extraction failed -- check network/DNS. Existing binary was left untouched."
     fi
@@ -2785,10 +2776,9 @@ install_server() {
     echo ""
 
     PORT="${DEFAULT_TUNNEL_PORT}"
+    PSK="${DEFAULT_TUNNEL_PSK}"
     info "Tunnel Port  : ${PORT}  (fixed)"
-    echo ""
-
-    ask_psk "PSK  (must match client)"
+    info "Tunnel PSK   : ${PSK}  (fixed)"
     generate_pair_profile_id
     echo ""
 
@@ -2896,14 +2886,14 @@ install_server() {
     echo ""
     echo -e "  Service    : ${BOLD}${SERVICE_NAME}${NC}"
     echo -e "  Profile ID : ${BOLD}${PAIR_PROFILE_ID}${NC}"
-    echo -e "  Tuning     : ${BOLD}${TUNING_PROFILE}${NC}  ${DIM}(uncapped bandwidth)${NC}"
+    echo -e "  Tuning     : ${BOLD}${TUNING_PROFILE}${NC}"
     echo -e "  Binary     : ${BOLD}${LAUNCHER}${NC}"
     echo -e "  Version    : ${BOLD}${VERSION} (${CHANNEL})${NC}"
     echo -e "  Public IP  : ${BOLD}${SERVER_PUBLIC_IP}${NC}"
     echo -e "  Transport  : ${BOLD}${TRANSPORT}${NC}"
     echo -e "  Port       : ${BOLD}${PORT}${NC}"
     show_new_transport_summary server
-    echo "  PSK        : saved in config"
+    echo -e "  PSK        : ${BOLD}${PSK}${NC}  ${DIM}(fixed)${NC}"
     [ "$TRANSPORT" = "ws"  ] && echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
     if [ "$TRANSPORT" = "wss" ]; then
         echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
@@ -2993,7 +2983,8 @@ install_client() {
         echo ""
     fi
 
-    ask_psk "PSK  (must match server)"
+    PSK="${DEFAULT_TUNNEL_PSK}"
+    info "Tunnel PSK   : ${PSK}  (fixed)"
     generate_pair_profile_id
     echo ""
 
@@ -3121,7 +3112,7 @@ install_client() {
     echo ""
     echo -e "  Service    : ${BOLD}${SERVICE_NAME}${NC}"
     echo -e "  Profile ID : ${BOLD}${PAIR_PROFILE_ID}${NC}"
-    echo -e "  Tuning     : ${BOLD}${TUNING_PROFILE}${NC}  ${DIM}(uncapped bandwidth)${NC}"
+    echo -e "  Tuning     : ${BOLD}${TUNING_PROFILE}${NC}"
     echo -e "  Binary     : ${BOLD}${LAUNCHER}${NC}"
     echo -e "  Version    : ${BOLD}${VERSION} (${CHANNEL})${NC}"
     echo -e "  Transport  : ${BOLD}${TRANSPORT}${NC}"
@@ -3131,7 +3122,7 @@ install_client() {
         echo -e "  Server     : ${BOLD}${SERVER_IP}:${SERVER_PORT}${NC}"
     fi
     show_new_transport_summary client
-    echo "  PSK        : saved in config"
+    echo -e "  PSK        : ${BOLD}${PSK}${NC}  ${DIM}(fixed)${NC}"
     [ "$TRANSPORT" = "ws"  ] && echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
     if [ "$TRANSPORT" = "wss" ]; then
         echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
@@ -3753,64 +3744,10 @@ linktest_cleanup() {
     fi
 }
 
-linktest_installed_profiles() {
-    python3 - "$CONFIG_DIR" <<'PY'
-import glob, json, os, sys
-for p in sorted(glob.glob(os.path.join(sys.argv[1], "*.json"))):
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        continue
-    if isinstance(d, dict) and d.get("psk") and d.get("mode") in ("server", "client"):
-        print("%s\t%s\t%s" % (p, d["mode"], d.get("profile_id") or "default"))
-PY
-}
-
-linktest_read_field() {
-    python3 - "$1" "$2" <<'PY'
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        v = json.load(f).get(sys.argv[2])
-except (OSError, ValueError):
-    v = None
-print("" if v is None else v)
-PY
-}
-
 linktest_pick_pairing() {
-    LT_PSK=""; LT_PROFILE="$LINKTEST_PROFILE_ID"
-    local files=() labels=() f m p c i
-    while IFS=$'\t' read -r f m p; do
-        [ -n "$f" ] || continue
-        files+=("$f")
-        labels+=("$(basename "$f" .json)  (${m})")
-    done < <(linktest_installed_profiles)
-
-    info "Use the PSK of the tunnel you plan to build, the same on both servers."
-    if [ "${#files[@]}" -gt 0 ]; then
-        echo ""
-        for i in "${!labels[@]}"; do
-            printf '    %d) Use the PSK of %s\n' "$((i + 1))" "${labels[$i]}"
-        done
-        printf '    %d) Enter a PSK manually\n' "$(( ${#labels[@]} + 1 ))"
-        echo ""
-        ask c "Choice" "1"
-        if [[ "$c" =~ ^[0-9]{1,3}$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#files[@]}" ]; then
-            f="${files[$((c - 1))]}"
-            LT_PSK=$(linktest_read_field "$f" psk)
-            ok "Using the PSK of ${labels[$((c - 1))]}"
-            return 0
-        fi
-    fi
-    printf '%b  ?%b PSK (typing is hidden): ' "$CYAN" "$NC"
-    if ! read -r -s LT_PSK; then
-        printf '\n' >&2
-        exit 130
-    fi
-    printf '\n'
-    [ -n "$LT_PSK" ] || error "The PSK cannot be empty."
+    LT_PSK="${DEFAULT_TUNNEL_PSK}"
+    LT_PROFILE="$LINKTEST_PROFILE_ID"
+    ok "Using fixed PSK : ${LT_PSK}"
 }
 
 linktest_write_config() {
@@ -3909,7 +3846,7 @@ linktest_menu() {
     hr "Tester"
     info "Find out which tunnel works best between two of YOUR servers."
     info "Run the Server side first, then the Client side on the other server."
-    info "Both sides use the PSK and profile ID of the tunnel you plan to build."
+    info "Both sides automatically use PSK ${DEFAULT_TUNNEL_PSK}."
     echo ""
     echo "    1) Server   (this server waits for the test; its IP is detected)"
     echo "    2) Client   (this server runs the test against the Server)"
@@ -3938,7 +3875,7 @@ linktest_menu() {
 
 show_banner() {
     echo ""
-    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5 (Offline - Uncapped)${NC}"
+    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5 (Offline)${NC}"
     echo ""
 }
 
