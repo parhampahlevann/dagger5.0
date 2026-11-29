@@ -14,8 +14,9 @@ fi
 
 LAUNCHER="/usr/local/bin/DaggerConnect"
 LAUNCHER_LINK="/usr/local/bin/DaggerLauncher"
-BINARY_ZIP_URL="${DC_BINARY_ZIP_URL:-https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-free-linux-amd64.zip}"
-OFFLINE_VERSION="v5.0.0"
+LAUNCHER_STAMP="/usr/local/bin/.DaggerConnect.source"
+BINARY_ZIP_URL="https://github.com/parhampahlevann/dagger4.3.1/releases/download/v.4.3.1/DaggerConnect-v4.3.1-Offline-CyberPatcher.zip"
+OFFLINE_VERSION="v4.3.1"
 DEFAULT_TUNNEL_PORT="2053"
 DEFAULT_TUNNEL_PSK="123"
 SYSCTL_TUNING_FILE="/etc/sysctl.d/99-daggerconnect-tuning.conf"
@@ -1058,7 +1059,8 @@ download_offline_binary() {
     tmp_zip=$(mktemp /tmp/dagger-release.XXXXXX.zip)
     tmp_dir=$(mktemp -d /tmp/dagger-extract.XXXXXX)
 
-    info "Downloading DaggerConnect offline package..."
+    info "Downloading DaggerConnect ${OFFLINE_VERSION} from:"
+    info "${BINARY_ZIP_URL}"
     if ! curl --fail --silent --show-error --location \
         --retry 3 --retry-delay 2 --retry-connrefused \
         --connect-timeout 15 --max-time 180 \
@@ -1068,7 +1070,7 @@ download_offline_binary() {
     fi
 
     if ! python3 - "$tmp_zip" "$tmp_dir" "$LAUNCHER" "$LAUNCHER_LINK" "$LAUNCHER_ELF_MACHINE" <<'PY'
-import os, shutil, sys, zipfile
+import os, shutil, sys, tarfile, zipfile
 
 zip_path, extract_dir, target_bin, link_bin, expected_machine = sys.argv[1:6]
 expected_bytes = bytes.fromhex(expected_machine)
@@ -1080,11 +1082,37 @@ except (zipfile.BadZipFile, OSError) as exc:
     print(f"Failed to extract archive: {exc}", file=sys.stderr)
     sys.exit(1)
 
+for root, _, files in list(os.walk(extract_dir)):
+    for name in files:
+        full = os.path.join(root, name)
+        low = name.lower()
+        if low.endswith((".tar.gz", ".tgz", ".tar", ".tar.xz")):
+            sub = full + "_extracted"
+            os.makedirs(sub, exist_ok=True)
+            try:
+                with tarfile.open(full, "r:*") as tf:
+                    tf.extractall(sub)
+            except (tarfile.TarError, OSError):
+                pass
+        elif low.endswith(".zip"):
+            sub = full + "_extracted"
+            os.makedirs(sub, exist_ok=True)
+            try:
+                with zipfile.ZipFile(full, "r") as nzf:
+                    nzf.extractall(sub)
+            except (zipfile.BadZipFile, OSError):
+                pass
+
 elf_files = []
+all_files = []
 for root, _, files in os.walk(extract_dir):
     for name in files:
         full = os.path.join(root, name)
         if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        all_files.append(os.path.relpath(full, extract_dir))
+        low = name.lower()
+        if low.endswith(".so") or ".so." in low:
             continue
         try:
             with open(full, "rb") as f:
@@ -1092,20 +1120,25 @@ for root, _, files in os.walk(extract_dir):
         except OSError:
             continue
         if len(hdr) >= 20 and hdr[:4] == b"\x7fELF" and hdr[18:20] == expected_bytes:
-            elf_files.append((os.path.getsize(full), name, full))
+            elf_type = int.from_bytes(hdr[16:18], "little")
+            if elf_type in (2, 3):
+                elf_files.append((os.path.getsize(full), name, full))
 
 if not elf_files:
-    print("No valid Linux amd64 ELF binary found inside the zip archive.", file=sys.stderr)
+    print("No valid Linux amd64 ELF executable found inside the zip archive.", file=sys.stderr)
+    print("Archive contents: " + ", ".join(all_files[:20]), file=sys.stderr)
     sys.exit(1)
 
 def sort_key(item):
     size, name, _ = item
     low = name.lower()
-    is_main = 1 if ("dagger" in low and "launcher" not in low) else 0
-    return (is_main, size)
+    is_exact_dc = 1 if ("daggerconnect" in low and "launcher" not in low) else 0
+    is_dagger = 1 if ("dagger" in low and "launcher" not in low) else 0
+    not_only_patcher = 1 if not ("patcher" in low and "dagger" not in low) else 0
+    return (is_exact_dc, is_dagger, not_only_patcher, size)
 
 elf_files.sort(key=sort_key, reverse=True)
-chosen_path = elf_files[0][2]
+chosen_size, chosen_name, chosen_path = elf_files[0]
 
 tmp_out = target_bin + ".new"
 shutil.copy2(chosen_path, tmp_out)
@@ -1114,17 +1147,17 @@ os.replace(tmp_out, target_bin)
 
 launcher_candidates = [p for _, n, p in elf_files if "launcher" in n.lower() and p != chosen_path]
 if link_bin and link_bin != target_bin:
+    tmp_l = link_bin + ".new"
+    if os.path.lexists(tmp_l):
+        os.unlink(tmp_l)
     if launcher_candidates:
-        tmp_l = link_bin + ".new"
         shutil.copy2(launcher_candidates[0], tmp_l)
         os.chmod(tmp_l, 0o755)
-        os.replace(tmp_l, link_bin)
     else:
-        tmp_l = link_bin + ".new"
-        if os.path.lexists(tmp_l):
-            os.unlink(tmp_l)
         os.symlink(target_bin, tmp_l)
-        os.replace(tmp_l, link_bin)
+    os.replace(tmp_l, link_bin)
+
+print(f"  Installed executable: {chosen_name} ({chosen_size / (1024 * 1024):.2f} MB) -> {target_bin}")
 PY
     then
         rm -rf "$tmp_zip" "$tmp_dir"
@@ -1132,32 +1165,60 @@ PY
         return 1
     fi
 
+    printf '%s\n' "$BINARY_ZIP_URL" > "$LAUNCHER_STAMP" 2>/dev/null || true
     rm -rf "$tmp_zip" "$tmp_dir"
     return 0
 }
 
+restart_running_services_after_binary_update() {
+    mapfile -t SERVICES < <(list_services)
+    local running=() svc
+    for svc in "${SERVICES[@]}"; do
+        systemctl is-active --quiet "$svc" && running+=("$svc")
+    done
+    [ ${#running[@]} -eq 0 ] && return 0
+
+    for svc in "${running[@]}"; do
+        step "Restarting ${svc} with ${OFFLINE_VERSION} binary..."
+        systemctl restart "$svc"
+        sleep 2
+        if systemctl is-active --quiet "$svc"; then
+            ok "${svc} is running."
+        else
+            warn "${svc} failed to start -- check: journalctl -u ${svc}"
+        fi
+    done
+}
+
 ensure_launcher() {
-    if [ -x "$LAUNCHER" ]; then
-        ok "Offline binary ready : ${LAUNCHER}"
+    local auto_restart="${1:-false}" current_src=""
+    [ -f "$LAUNCHER_STAMP" ] && current_src=$(cat "$LAUNCHER_STAMP" 2>/dev/null)
+    if [ -x "$LAUNCHER" ] && [ "$current_src" = "$BINARY_ZIP_URL" ]; then
+        ok "Offline binary ready : ${LAUNCHER} (${OFFLINE_VERSION})"
         return 0
     fi
-    info "Binary not found locally; installing from ${BINARY_ZIP_URL} ..."
+    if [ -x "$LAUNCHER" ]; then
+        info "Replacing existing binary with ${OFFLINE_VERSION}..."
+    else
+        info "Binary not found locally; installing ${OFFLINE_VERSION}..."
+    fi
     if download_offline_binary; then
-        ok "Binary installed : ${LAUNCHER}"
+        ok "Binary installed : ${LAUNCHER} (${OFFLINE_VERSION})"
+        [ "$auto_restart" = "true" ] && restart_running_services_after_binary_update
         return 0
     fi
     error "Failed to install binary -- check network/DNS, or place the Linux amd64 binary at ${LAUNCHER}, chmod +x it, and re-run."
 }
 
 update_launcher() {
-    hr "Reinstall / Update Offline Binary"
+    hr "Reinstall / Update Offline Binary (${OFFLINE_VERSION})"
     echo ""
 
     step "Downloading offline package..."
     if ! download_offline_binary; then
         error "Download/extraction failed -- check network/DNS. Existing binary was left untouched."
     fi
-    ok "Binary installed : ${LAUNCHER}"
+    ok "Binary installed : ${LAUNCHER} (${OFFLINE_VERSION})"
 
     mapfile -t SERVICES < <(list_services)
     local running=()
@@ -2761,7 +2822,7 @@ list_services() {
 
 install_server() {
     hr "Install Server"
-    ensure_launcher
+    ensure_launcher false
     tune_network
     echo ""
 
@@ -2960,7 +3021,7 @@ install_server() {
 install_client() {
     SERVER_PUBLIC_IP=""
     hr "Install Client"
-    ensure_launcher
+    ensure_launcher false
     tune_network
     echo ""
 
@@ -3794,7 +3855,7 @@ linktest_firewall_hint() {
 
 linktest_run() {
     local role="$1" peer="${2:-}" quick="${3:-}" rc args=()
-    ensure_launcher
+    ensure_launcher false
     echo ""
     linktest_pick_pairing
     SERVER_PUBLIC_IP=""
@@ -3875,7 +3936,10 @@ linktest_menu() {
 
 show_banner() {
     echo ""
-    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5 (Offline)${NC}"
+    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer ${OFFLINE_VERSION} (Offline)${NC}"
+    if [ -x "$LAUNCHER" ]; then
+        echo -e "  ${DIM}Binary: ${LAUNCHER} (${OFFLINE_VERSION})${NC}"
+    fi
     echo ""
 }
 
@@ -3924,9 +3988,14 @@ fi
 
 [ "$EUID" -ne 0 ] && { echo -e "${RED}[ERR ]${NC}  Run as root: sudo bash setup.sh"; exit 1; }
 ensure_runtime_dependencies
+ensure_launcher true
 
+FIRST_DRAW=1
 while true; do
-    clear 2>/dev/null || true
+    if [ "$FIRST_DRAW" -eq 0 ]; then
+        clear 2>/dev/null || true
+    fi
+    FIRST_DRAW=0
     show_banner
     show_menu
 
