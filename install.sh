@@ -16,6 +16,7 @@ LAUNCHER="/usr/local/bin/DaggerConnect"
 LAUNCHER_LINK="/usr/local/bin/DaggerLauncher"
 BINARY_ZIP_URL="https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-free-linux-amd64.zip"
 OFFLINE_VERSION="v5.0.0"
+DEFAULT_TUNNEL_PORT="2053"
 
 case "$(uname -m)" in
     x86_64|amd64) LAUNCHER_ARCH="amd64"; LAUNCHER_ELF_MACHINE="3e00" ;;
@@ -30,17 +31,18 @@ SERVICE_FILE=""
 TRANSPORT=""
 XHTTP_CDN="false"
 XHTTP_CDN_HOST=""
-XHTTP_CDN_PORT="443"
+XHTTP_CDN_PORT="${DEFAULT_TUNNEL_PORT}"
 XHTTP_CDN_IPS=""
 XHTTP_INSECURE="true"
-XHTTP_ORIGIN_PORT="8443"
+XHTTP_ORIGIN_PORT="${DEFAULT_TUNNEL_PORT}"
 XHTTP_PEER_IP=""
 XHTTP_PUBLIC_IP=""
-XHTTP_CDN_POOL="6"
-XHTTP_UP_MAX_BYTES="65536"
-XHTTP_BUFFER_BYTES="32768"
-XHTTP_PROBE_MS="8000"
-XHTTP_SOCKET_BUF_BYTES="131072"
+XHTTP_CDN_POOL="12"
+XHTTP_UP_MAX_BYTES="1048576"
+XHTTP_UP_CONCURRENCY="12"
+XHTTP_BUFFER_BYTES="524288"
+XHTTP_PROBE_MS="5000"
+XHTTP_SOCKET_BUF_BYTES="4194304"
 CHANNEL="offline"
 VERSION="${OFFLINE_VERSION}"
 SERVER_PUBLIC_IP=""
@@ -48,6 +50,17 @@ SSL_MODE=""
 DOMAIN=""
 CERT_FILE=""
 KEY_FILE=""
+
+TUNING_PROFILE="stable"
+TUNNEL_LOG_LEVEL="info"
+TUNNEL_RETRY_INTERVAL="2"
+TUNNEL_DIAL_TIMEOUT="10"
+IPX_SOCK_BUF="4194304"
+VIP_MTU="1280"
+TUNING_NICE="0"
+TUNING_GOGC=""
+TUNING_GOMEMLIMIT=""
+TUNING_GOMAXPROCS=""
 
 info()  { printf '  %s\n' "$*"; }
 ok()    { printf '%b  OK%b  %s\n' "$GREEN" "$NC" "$*"; }
@@ -187,52 +200,41 @@ ask_psk() {
     done
 }
 
-ask_service_name() {
-    local svc_name svc_file
+generate_random_service_name() {
+    local role="${1:-srv}" prefix="dc-srv" rand_id svc_name svc_file
+    [ "$role" = "client" ] && prefix="dc-cli"
 
     while true; do
-        ask LABEL "Service name" ""
-        if [ -z "$LABEL" ]; then
-            warn "Service Name cannot be empty."
-            continue
-        fi
-        if ! validate_label "$LABEL"; then
-            warn "Only letters, numbers, - and _ are allowed."
-            continue
-        fi
-        if service_name_taken_by_system "$LABEL"; then
-            warn "A system service is already called ${LABEL}. Choose another name."
-            continue
-        fi
-
-        svc_name="${LABEL}"
+        rand_id=$(python3 -c 'import secrets; print(secrets.token_hex(3))')
+        svc_name="${prefix}-${rand_id}"
         svc_file="/etc/systemd/system/${svc_name}.service"
 
+        if service_name_taken_by_system "$svc_name"; then
+            continue
+        fi
         if [ -f "$svc_file" ] || \
            [ -f "${CONFIG_DIR}/${svc_name}.json" ] || \
            [ -f "${CONFIG_DIR}/${svc_name}.yaml" ]; then
-            echo ""
-            warn "Already exists: ${svc_name}"
-            ask OVERWRITE "Overwrite? (y/n)" "n"
-            if [ "$OVERWRITE" = "y" ] || [ "$OVERWRITE" = "Y" ]; then
-                break
-            fi
-            info "Enter a different service name."
-            echo ""
             continue
         fi
-
         break
     done
 
+    LABEL="${svc_name}"
     CONFIG_FMT="json"
     SERVICE_NAME="${LABEL}"
     SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
     CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.${CONFIG_FMT}"
 
-    echo ""
-    info "Service Name : ${SERVICE_NAME}"
+    info "Service Name : ${SERVICE_NAME}  (auto-generated)"
     info "Config File  : ${CONFIG}"
+}
+
+generate_pair_profile_id() {
+    local hash
+    hash=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:10])' "$PSK")
+    PAIR_PROFILE_ID="dc-${hash}"
+    info "Profile ID   : ${PAIR_PROFILE_ID}  (auto-generated)"
 }
 
 detect_server_public_ip() {
@@ -430,7 +432,7 @@ show_firewall_note() {
             echo -e "  ${YELLOW}Firewall: TCP ${port}..$((port + 255)) (raw range) and TCP ${lane} (lane).${NC}"
             echo -e "  ${DIM}Client side: TCP ${lane} in is optional; the lanes pick whichever side opens them faster.${NC}" ;;
         tun)
-            echo -e "  ${YELLOW}Firewall: TCP $(lane_tcp_port "${TUN_L4_PORT:-443}") (lane; the raw wire needs no port).${NC}" ;;
+            echo -e "  ${YELLOW}Firewall: TCP $(lane_tcp_port "${TUN_L4_PORT:-${DEFAULT_TUNNEL_PORT}}") (lane; the raw wire needs no port).${NC}" ;;
     esac
 }
 
@@ -479,10 +481,10 @@ ask_xhttp_cdn() {
     local side="$1"
     XHTTP_CDN="false"
     XHTTP_CDN_HOST=""
-    XHTTP_CDN_PORT="443"
+    XHTTP_CDN_PORT="${DEFAULT_TUNNEL_PORT}"
     XHTTP_CDN_IPS=""
     XHTTP_INSECURE="true"
-    XHTTP_ORIGIN_PORT="8443"
+    XHTTP_ORIGIN_PORT="${DEFAULT_TUNNEL_PORT}"
     XHTTP_PEER_IP=""
     XHTTP_PUBLIC_IP=""
 
@@ -501,10 +503,9 @@ ask_xhttp_cdn() {
     if [ "$side" = "client" ]; then
         echo ""
         echo -e "  ${BOLD}This side is the origin${NC}"
-        echo -e "  ${DIM}Cloudflare connects to THIS machine. Point your domain's DNS record${NC}"
-        echo -e "  ${DIM}here, orange cloud on, and open the port below in the firewall.${NC}"
-        echo ""
-        ask_num_range XHTTP_ORIGIN_PORT "Origin port" 8443 1 65535
+        echo -e "  ${DIM}Cloudflare connects to THIS machine on fixed port ${DEFAULT_TUNNEL_PORT}.${NC}"
+        echo -e "  ${DIM}Point your domain's DNS record here, orange cloud on, and open TCP ${DEFAULT_TUNNEL_PORT}.${NC}"
+        XHTTP_ORIGIN_PORT="${DEFAULT_TUNNEL_PORT}"
 
         echo ""
         local mine
@@ -523,10 +524,8 @@ ask_xhttp_cdn() {
     echo -e "  ${YELLOW}That domain's DNS record must point at the FOREIGN server,${NC}"
     echo -e "  ${YELLOW}not at this one, with the orange cloud on.${NC}"
     echo ""
-    echo -e "  ${DIM}Cloudflare forwards these HTTPS ports only:${NC}"
-    echo -e "  ${DIM}443, 2053, 2083, 2087, 2096, 8443${NC}"
-    echo -e "  ${DIM}Use the same port the far side waits on.${NC}"
-    ask_num_range XHTTP_CDN_PORT "Port" 443 1 65535
+    XHTTP_CDN_PORT="${DEFAULT_TUNNEL_PORT}"
+    info "Cloudflare HTTPS port : ${XHTTP_CDN_PORT}  (fixed)"
     echo ""
     echo -e "  ${BOLD}Edge IPv4 addresses (comma-separated)${NC}"
     echo ""
@@ -538,10 +537,6 @@ ask_xhttp_cdn() {
     done
     XHTTP_CDN_IPS="$(normalize_edge_ips "$XHTTP_CDN_IPS")"
     ok "Edge addresses: ${XHTTP_CDN_IPS}"
-
-    echo ""
-    echo ""
-    ask_num_range XHTTP_CDN_POOL "Connections" 6 1 64
 
     echo ""
     while true; do
@@ -766,9 +761,299 @@ ask_ssl_cert() {
     esac
 }
 
+apply_sysctl_tuning() {
+    local profile="$1"
+    local sysctl_file="/etc/sysctl.d/99-daggerconnect-tuning.conf"
+    local cc="cubic"
+
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    if [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] && \
+       grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        cc="bbr"
+    fi
+
+    mkdir -p /etc/sysctl.d 2>/dev/null || true
+
+    case "$profile" in
+        stable)
+            cat > "$sysctl_file" << EOF
+# DaggerConnect Tuning Profile: stable (maximum stability & resilience, no speed caps)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 262144 33554432
+net.ipv4.tcp_wmem = 4096 262144 33554432
+net.core.netdev_max_backlog = 32768
+net.core.somaxconn = 32768
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_autocorking = 1
+net.ipv4.tcp_retries2 = 10
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
+EOF
+            ;;
+        fast)
+            cat > "$sysctl_file" << EOF
+# DaggerConnect Tuning Profile: fast (lightweight, low ping & high speed, no speed caps)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 524288
+net.core.wmem_default = 524288
+net.ipv4.tcp_rmem = 4096 524288 67108864
+net.ipv4.tcp_wmem = 4096 524288 67108864
+net.core.netdev_max_backlog = 65536
+net.core.somaxconn = 65536
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_keepalive_time = 45
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 5
+EOF
+            ;;
+        turbo)
+            cat > "$sysctl_file" << EOF
+# DaggerConnect Tuning Profile: turbo (maximum uncapped throughput + stability)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.rmem_max = 134217728
+net.core.wmem_max = 134217728
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.optmem_max = 65536
+net.ipv4.tcp_rmem = 4096 1048576 134217728
+net.ipv4.tcp_wmem = 4096 1048576 134217728
+net.ipv4.udp_rmem_min = 65536
+net.ipv4.udp_wmem_min = 65536
+net.core.netdev_max_backlog = 131072
+net.core.somaxconn = 65536
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
+EOF
+            ;;
+        gaming)
+            cat > "$sysctl_file" << EOF
+# DaggerConnect Tuning Profile: gaming (ultra-low ping, jitter & latency + stability)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 131072
+net.core.wmem_default = 131072
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 131072 16777216
+net.core.netdev_max_backlog = 32768
+net.core.somaxconn = 32768
+net.core.busy_read = 50
+net.core.busy_poll = 50
+net.ipv4.tcp_notsent_lowat = 8192
+net.ipv4.tcp_low_latency = 1
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_keepalive_time = 30
+net.ipv4.tcp_keepalive_intvl = 5
+net.ipv4.tcp_keepalive_probes = 4
+EOF
+            ;;
+        low-cpu)
+            cat > "$sysctl_file" << EOF
+# DaggerConnect Tuning Profile: low-cpu (minimal CPU, RAM & overhead traffic)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.rmem_max = 8388608
+net.core.wmem_max = 8388608
+net.core.rmem_default = 131072
+net.core.wmem_default = 131072
+net.ipv4.tcp_rmem = 4096 131072 8388608
+net.ipv4.tcp_wmem = 4096 131072 8388608
+net.core.netdev_max_backlog = 8192
+net.core.somaxconn = 8192
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_autocorking = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_keepalive_time = 120
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+EOF
+            ;;
+    esac
+
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -e -p "$sysctl_file" >/dev/null 2>&1 || sysctl -p "$sysctl_file" >/dev/null 2>&1 || true
+    fi
+    ok "Kernel network tuning applied (${profile}, congestion control: ${cc})."
+}
+
+apply_tuning_profile() {
+    local profile="$1" cpus
+    TUNING_PROFILE="$profile"
+    TUNING_NICE="0"
+    TUNING_GOGC=""
+    TUNING_GOMEMLIMIT=""
+    TUNING_GOMAXPROCS=""
+
+    case "$profile" in
+        stable)
+            CLIENT_CONN_POOL="8"
+            XHTTP_CDN_POOL="8"
+            XHTTP_UP_MAX_BYTES="524288"
+            XHTTP_UP_CONCURRENCY="8"
+            XHTTP_BUFFER_BYTES="262144"
+            XHTTP_PROBE_MS="5000"
+            XHTTP_SOCKET_BUF_BYTES="2097152"
+            TUNNEL_LOG_LEVEL="info"
+            TUNNEL_RETRY_INTERVAL="2"
+            TUNNEL_DIAL_TIMEOUT="15"
+            IPX_SOCK_BUF="4194304"
+            VIP_MTU="1280"
+            TUNING_NICE="-5"
+            TUNING_GOGC="100"
+            ;;
+        fast)
+            CLIENT_CONN_POOL="12"
+            XHTTP_CDN_POOL="12"
+            XHTTP_UP_MAX_BYTES="1048576"
+            XHTTP_UP_CONCURRENCY="12"
+            XHTTP_BUFFER_BYTES="524288"
+            XHTTP_PROBE_MS="4000"
+            XHTTP_SOCKET_BUF_BYTES="4194304"
+            TUNNEL_LOG_LEVEL="warn"
+            TUNNEL_RETRY_INTERVAL="1"
+            TUNNEL_DIAL_TIMEOUT="8"
+            IPX_SOCK_BUF="8388608"
+            VIP_MTU="1360"
+            TUNING_NICE="-10"
+            TUNING_GOGC="200"
+            ;;
+        turbo)
+            CLIENT_CONN_POOL="24"
+            XHTTP_CDN_POOL="20"
+            XHTTP_UP_MAX_BYTES="4194304"
+            XHTTP_UP_CONCURRENCY="16"
+            XHTTP_BUFFER_BYTES="1048576"
+            XHTTP_PROBE_MS="6000"
+            XHTTP_SOCKET_BUF_BYTES="8388608"
+            TUNNEL_LOG_LEVEL="warn"
+            TUNNEL_RETRY_INTERVAL="2"
+            TUNNEL_DIAL_TIMEOUT="10"
+            IPX_SOCK_BUF="16777216"
+            VIP_MTU="1400"
+            TUNING_NICE="-10"
+            TUNING_GOGC="300"
+            ;;
+        gaming)
+            CLIENT_CONN_POOL="6"
+            XHTTP_CDN_POOL="6"
+            XHTTP_UP_MAX_BYTES="262144"
+            XHTTP_UP_CONCURRENCY="8"
+            XHTTP_BUFFER_BYTES="131072"
+            XHTTP_PROBE_MS="3000"
+            XHTTP_SOCKET_BUF_BYTES="1048576"
+            TUNNEL_LOG_LEVEL="error"
+            TUNNEL_RETRY_INTERVAL="1"
+            TUNNEL_DIAL_TIMEOUT="5"
+            IPX_SOCK_BUF="4194304"
+            VIP_MTU="1280"
+            TUNING_NICE="-15"
+            TUNING_GOGC="250"
+            if [ "$TRANSPORT" = "quantum" ]; then
+                QM_PROFILE="gaming"
+            fi
+            ;;
+        low-cpu)
+            CLIENT_CONN_POOL="3"
+            XHTTP_CDN_POOL="3"
+            XHTTP_UP_MAX_BYTES="262144"
+            XHTTP_UP_CONCURRENCY="4"
+            XHTTP_BUFFER_BYTES="65536"
+            XHTTP_PROBE_MS="20000"
+            XHTTP_SOCKET_BUF_BYTES="524288"
+            TUNNEL_LOG_LEVEL="error"
+            TUNNEL_RETRY_INTERVAL="5"
+            TUNNEL_DIAL_TIMEOUT="15"
+            IPX_SOCK_BUF="1048576"
+            VIP_MTU="1280"
+            TUNING_NICE="5"
+            TUNING_GOGC="40"
+            TUNING_GOMEMLIMIT="256MiB"
+            cpus=$(nproc 2>/dev/null || echo 1)
+            if [ "$cpus" -gt 2 ]; then
+                TUNING_GOMAXPROCS="2"
+            else
+                TUNING_GOMAXPROCS="1"
+            fi
+            ;;
+    esac
+
+    apply_sysctl_tuning "$profile"
+    ok "Tuning profile selected : ${TUNING_PROFILE} (uncapped bandwidth)"
+}
+
+ask_tuning_profile() {
+    echo ""
+    echo -e "  ${BOLD}Tuning Profile:${NC}"
+    echo "    1)  stable   - Most stable & resilient connection"
+    echo "    2)  fast     - Fastest & lightest connection (low ping, high speed)"
+    echo "    3)  turbo    - Maximum uncapped speed with high stability"
+    echo "    4)  gaming   - Ultra-low ping, jitter & latency with stable connection"
+    echo "    5)  low-cpu  - Lowest CPU, RAM & overhead traffic usage"
+    echo ""
+    while true; do
+        ask TUNING_CHOICE "Select Tuning Profile" "1"
+        case "${TUNING_CHOICE,,}" in
+            1|stable)                       TUNING_PROFILE="stable";  break ;;
+            2|fast)                         TUNING_PROFILE="fast";    break ;;
+            3|turbo)                        TUNING_PROFILE="turbo";   break ;;
+            4|gaming|game)                  TUNING_PROFILE="gaming";  break ;;
+            5|low-cpu|lowcpu|"low cpu"|low) TUNING_PROFILE="low-cpu"; break ;;
+            *) warn "Please enter 1-5 or profile name (stable, fast, turbo, gaming, low-cpu)." ;;
+        esac
+    done
+    apply_tuning_profile "$TUNING_PROFILE"
+}
+
 tune_network() {
-    info "This core tunes kernel buffer/queue ceilings automatically at tunnel startup."
-    info "Existing sysctl files, congestion control and interface queues are preserved."
+    info "Bandwidth and speed caps removed; full tuning profile will be applied at the final step."
 }
 
 download_offline_binary() {
@@ -1008,17 +1293,7 @@ build_ports_yaml() {
 SOCKS5_ENABLED="false"
 SOCKS5_BIND=""
 
-CLIENT_CONN_POOL="6"
-
-ask_connection_pool() {
-    local default_pool=6
-    echo ""
-    echo -e "  ${BOLD}Connection Pool:${NC}"
-    echo ""
-    info "This is the MINIMUM (the core keeps at least 3). Under load the server asks for more"
-    info "carriers by itself (up to 16) and idle extra ones are closed again after a few minutes."
-    ask_num_range CLIENT_CONN_POOL "Minimum connections per path" "$default_pool" 1 64
-}
+CLIENT_CONN_POOL="12"
 
 virtual_ip_tool() {
     python3 -c '
@@ -1090,21 +1365,21 @@ apply_virtual_ip() {
     [ "${VIP_ENABLED:-false}" = "true" ] || return 0
     python3 -c '
 import json, os, sys
-path, name, local, peer = sys.argv[1:]
+path, name, local, peer, mtu = sys.argv[1:]
 with open(path, encoding="utf-8") as handle:
     doc = json.load(handle)
-doc["virtual_ip"] = {"enabled": True, "name": name, "local": local + "/30", "peer": peer + "/30", "mtu": 1280}
+doc["virtual_ip"] = {"enabled": True, "name": name, "local": local + "/30", "peer": peer + "/30", "mtu": int(mtu)}
 tmp = path + ".vip"
 with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
     json.dump(doc, handle, indent=2)
     handle.write("\n")
 os.replace(tmp, path)
-' "$CONFIG" "$VIP_NAME" "$VIP_LOCAL" "$VIP_PEER" || warn "Virtual IP could not be added to the config."
+' "$CONFIG" "$VIP_NAME" "$VIP_LOCAL" "$VIP_PEER" "${VIP_MTU:-1280}" || warn "Virtual IP could not be added to the config."
 }
 
 show_virtual_ip_summary() {
     [ "${VIP_ENABLED:-false}" = "true" ] || return 0
-    echo -e "  Virtual IP: ${BOLD}${VIP_LOCAL}${NC}  other end ${BOLD}${VIP_PEER}${NC}  ${DIM}(device ${VIP_NAME}; set the mirrored pair there)${NC}"
+    echo -e "  Virtual IP: ${BOLD}${VIP_LOCAL}${NC}  other end ${BOLD}${VIP_PEER}${NC}  ${DIM}(device ${VIP_NAME}, MTU ${VIP_MTU:-1280}; set the mirrored pair there)${NC}"
 }
 
 ask_socks5() {
@@ -1159,7 +1434,10 @@ ask_tun_encapsulation() {
     TUN_ENCAP=ipx
     TUN_L4_PORT=""
     case "$TUN_PROFILE" in
-        tcp|udp) ask_num_range TUN_L4_PORT "Service port (match both ends)" 443 1 65535 ;;
+        tcp|udp)
+            TUN_L4_PORT="${DEFAULT_TUNNEL_PORT}"
+            info "TUN service port : ${TUN_L4_PORT}  (fixed)"
+            ;;
     esac
     return 0
 }
@@ -1191,21 +1469,20 @@ ask_quantum_settings() {
 
 ask_server_endpoint() {
     while true; do
-        ask SERVER_ADDR "Server IPv4:port" ""
+        ask SERVER_ADDR "Server IPv4" ""
         SERVER_IP="${SERVER_ADDR%%:*}"
-        SERVER_PORT="${SERVER_ADDR##*:}"
-        if ! validate_ip "$SERVER_IP" || ! [[ "$SERVER_PORT" =~ ^[0-9]{1,5}$ ]] ||
-           [ "$SERVER_IP" = "$SERVER_PORT" ] || [ "$SERVER_PORT" -lt 1 ] || [ "$SERVER_PORT" -gt 65535 ]; then
-            warn "Use IPv4:port, with a port between 1 and 65535."
+        if ! validate_ip "$SERVER_IP"; then
+            warn "Enter a valid IPv4 address (port ${DEFAULT_TUNNEL_PORT} is set automatically)."
             continue
         fi
         if [ "$TRANSPORT" = dc6 ] && ! validate_transport_ip "$SERVER_IP" 4 client; then
             warn "Enter a unicast IPv4 address."
             continue
         fi
-        SERVER_PORT=$((10#$SERVER_PORT))
+        SERVER_PORT="${DEFAULT_TUNNEL_PORT}"
         break
     done
+    info "Server Endpoint : ${SERVER_IP}:${SERVER_PORT}  (fixed tunnel port)"
 }
 
 ask_tun_liveness() {
@@ -1251,8 +1528,11 @@ write_native_dc_config() {
         mkdir -p "$CONFIG_DIR" || error "Cannot create config directory."
     fi
     tmp=$(umask 077; mktemp "${CONFIG}.XXXXXX") || error "Cannot create temporary config."
-    if ! python3 -c '
-import ipaddress, json, sys
+    if ! DC_LOG_LEVEL="${TUNNEL_LOG_LEVEL:-info}" \
+         DC_RETRY_INTERVAL="${TUNNEL_RETRY_INTERVAL:-2}" \
+         DC_DIAL_TIMEOUT="${TUNNEL_DIAL_TIMEOUT:-10}" \
+         python3 -c '
+import ipaddress, json, os, sys
 role, transport, endpoint, license_addr, ipv6_addr, psk, common, maps, socks, pool = sys.argv[1:]
 def address(value, family, wildcard=False):
     host, port = value.rsplit(":", 1)
@@ -1269,7 +1549,7 @@ if role not in ("server", "client") or transport != "dc6" or not psk:
     raise ValueError("invalid transport configuration")
 port = address(endpoint, 6 if transport == "dc6" else 4, role == "server" and transport == "dc6")
 doc = json.loads(common)
-doc.update(mode=role, transport=transport, psk=psk, log_level="info")
+doc.update(mode=role, transport=transport, psk=psk, log_level=os.environ.get("DC_LOG_LEVEL", "info"))
 if role == "server":
     mappings = json.loads(maps)
     for m in mappings:
@@ -1282,15 +1562,21 @@ if role == "server":
 else:
     address(license_addr, 4)
     pool = int(pool)
-    if not 1 <= pool <= 64: raise ValueError("invalid connection pool")
-    path = dict(transport=transport, addr=license_addr, connection_pool=pool, retry_interval=3, dial_timeout=10)
+    if not 1 <= pool <= 256: raise ValueError("invalid connection pool")
+    path = dict(
+        transport=transport,
+        addr=license_addr,
+        connection_pool=pool,
+        retry_interval=int(os.environ.get("DC_RETRY_INTERVAL", "2")),
+        dial_timeout=int(os.environ.get("DC_DIAL_TIMEOUT", "10")),
+    )
     if transport == "dc6":
         address(ipv6_addr, 6)
         path["ipv6_addr"] = ipv6_addr
     doc["paths"] = [path]
 print(json.dumps(doc, indent=2))
 ' "$role" "$transport" "$endpoint" "$license_addr" "$ipv6_addr" "$psk" \
-        "$common" "$maps" "$socks" "${CLIENT_CONN_POOL:-2}" > "$tmp"; then
+        "$common" "$maps" "$socks" "${CLIENT_CONN_POOL:-8}" > "$tmp"; then
         rm -f "$tmp"
         error "Invalid transport configuration; existing config left unchanged."
     fi
@@ -1319,7 +1605,7 @@ write_server_config_tcp() {
   "mode": "server",
   "transport": "tcp",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1329,18 +1615,18 @@ write_server_config_tcp() {
       ]
     }
   ],
-' "$psk" "$port" "$ports_json"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_json"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: tcp
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: tcp
     maps:
 %s
-' "$psk" "$port" "$ports_yaml"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_yaml"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1373,30 +1659,30 @@ write_client_config_tcp() {
   "mode": "client",
   "transport": "tcp",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "tcp",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: tcp
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: tcp
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1412,7 +1698,7 @@ write_server_config_ws() {
   "mode": "server",
   "transport": "ws",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1425,12 +1711,12 @@ write_server_config_ws() {
   "ws_settings": {
     "path": "%s"
   },
-' "$psk" "$port" "$ports_json" "$ws_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_json" "$ws_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: ws
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: ws
@@ -1439,7 +1725,7 @@ listeners:
 ws_settings:
   path: "%s"
 
-' "$psk" "$port" "$ports_yaml" "$ws_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_yaml" "$ws_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1451,36 +1737,36 @@ write_client_config_ws() {
   "mode": "client",
   "transport": "ws",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "ws",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "ws_settings": {
     "path": "%s"
   },
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$ws_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$ws_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: ws
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: ws
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 ws_settings:
   path: "%s"
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$ws_path"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$ws_path"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1496,7 +1782,7 @@ write_server_config_wss() {
   "mode": "server",
   "transport": "wss",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1511,12 +1797,12 @@ write_server_config_wss() {
   "ws_settings": {
     "path": "%s"
   },
-' "$psk" "$port" "$cert" "$key" "$ports_json" "$ws_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$cert" "$key" "$ports_json" "$ws_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: wss
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: wss
@@ -1527,7 +1813,7 @@ listeners:
 ws_settings:
   path: "%s"
 
-' "$psk" "$port" "$cert" "$key" "$ports_yaml" "$ws_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$cert" "$key" "$ports_yaml" "$ws_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1539,37 +1825,37 @@ write_client_config_wss() {
   "mode": "client",
   "transport": "wss",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "wss",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "ws_settings": {
     "path": "%s"
   },
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$ws_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$ws_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: wss
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: wss
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 ws_settings:
   path: "%s"
 
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$ws_path"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$ws_path"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1585,7 +1871,7 @@ write_server_config_http() {
   "mode": "server",
   "transport": "http",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1599,12 +1885,12 @@ write_server_config_http() {
     "fake_domain": "%s",
     "path": "%s"
   },
-' "$psk" "$port" "$ports_json" "$http_domain" "$http_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_json" "$http_domain" "$http_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: http
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: http
@@ -1614,7 +1900,7 @@ http_settings:
   fake_domain: "%s"
   path: "%s"
 
-' "$psk" "$port" "$ports_yaml" "$http_domain" "$http_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_yaml" "$http_domain" "$http_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1635,9 +1921,8 @@ write_server_config_xhttp() {
 
     transport="xhttp"
     [ "$secure" = "true" ] && transport="xhttps"
-    [ -z "$pool" ] && pool=6
-    up_concurrency=2
-    [ "$cdn" = "true" ] && up_concurrency=8
+    [ -z "$pool" ] && pool="${XHTTP_CDN_POOL:-12}"
+    up_concurrency="${XHTTP_UP_CONCURRENCY:-12}"
 
     cert_json=""
     cert_yaml=""
@@ -1654,7 +1939,7 @@ write_server_config_xhttp() {
   "mode": "server",
   "transport": "%s",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1682,7 +1967,7 @@ write_server_config_xhttp() {
       "edge_ips": [%s]
     }
   },
-' "$transport" "$psk" "$port" "$pool" "$peer_json" "$ports_json" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$pool" "$peer_json" "$ports_json" \
   "$path" "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES" \
   "$insecure" "$cdn_host" "$cdn_port" "$edge_json"
         else
@@ -1690,7 +1975,7 @@ write_server_config_xhttp() {
   "mode": "server",
   "transport": "%s",
   "psk": "%s",
-  "log_level": "info",%s
+  "log_level": "%s",%s
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1709,7 +1994,7 @@ write_server_config_xhttp() {
     "probe_ms": %s,
     "socket_buf_bytes": %s
   },
-' "$transport" "$psk" "$cert_json" "$port" "$ports_json" "$path" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$cert_json" "$port" "$ports_json" "$path" \
   "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES"
         fi
         build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
@@ -1719,7 +2004,7 @@ write_server_config_xhttp() {
             printf 'mode: server
 transport: %s
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     connection_pool: %s
@@ -1742,14 +2027,14 @@ xhttp:
     port: %s
     edge_ips: %s
 
-' "$transport" "$psk" "$port" "$pool" "$peer_yaml" "$ports_yaml" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$pool" "$peer_yaml" "$ports_yaml" \
   "$path" "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES" \
   "$insecure" "$cdn_host" "$cdn_port" "$edge_yaml"
         else
             printf 'mode: server
 transport: %s
 psk: "%s"
-log_level: info%s
+log_level: %s%s
 listeners:
 - addr: "0.0.0.0:%s"
     maps:
@@ -1764,7 +2049,7 @@ xhttp:
   probe_ms: %s
   socket_buf_bytes: %s
 
-' "$transport" "$psk" "$cert_yaml" "$port" "$ports_yaml" "$path" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$cert_yaml" "$port" "$ports_yaml" "$path" \
   "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES"
         fi
         build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
@@ -1779,8 +2064,7 @@ write_client_config_xhttp() {
 
     transport="xhttp"
     [ "$secure" = "true" ] && transport="xhttps"
-    up_concurrency=2
-    [ "$cdn" = "true" ] && up_concurrency=8
+    up_concurrency="${XHTTP_UP_CONCURRENCY:-12}"
 
     addr="${server_ip}:${server_port}"
     peer_json=$(build_edge_ips_json "$(echo "$server_ip" | xargs)")
@@ -1801,14 +2085,14 @@ write_client_config_xhttp() {
   "mode": "client",
   "transport": "%s",
   "psk": "%s",
-  "log_level": "info",%s
+  "log_level": "%s",%s
   "paths": [
     {
       "addr": "%s",
       "peer_ips": [%s],
       "public_ip": "%s",
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "xhttp": {
@@ -1825,20 +2109,21 @@ write_client_config_xhttp() {
       "origin_bind": "0.0.0.0:%s"
     }
   },
-' "$transport" "$psk" "$cert_json" "$addr" "$peer_json" "$public_ip" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$cert_json" "$addr" "$peer_json" "$public_ip" \
+  "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" \
   "$path" "$mode" "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES" "$origin_port"
         else
             printf '{
   "mode": "client",
   "transport": "%s",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "addr": "%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "xhttp": {
@@ -1852,7 +2137,7 @@ write_client_config_xhttp() {
     "socket_buf_bytes": %s,
     "allow_insecure_tls": %s
   },
-' "$transport" "$psk" "$addr" "$CLIENT_CONN_POOL" "$path" "$mode" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$addr" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$path" "$mode" \
   "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES" "$insecure"
         fi
         build_dc_json; printf '}\n'; } > "$CONFIG"
@@ -1862,13 +2147,13 @@ write_client_config_xhttp() {
             printf 'mode: client
 transport: %s
 psk: "%s"
-log_level: info%s
+log_level: %s%s
 paths:
 - addr: "%s"
     peer_ips: %s
     public_ip: "%s"
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 xhttp:
   path: "%s"
@@ -1883,18 +2168,19 @@ xhttp:
     enabled: true
     origin_bind: "0.0.0.0:%s"
 
-' "$transport" "$psk" "$cert_yaml" "$addr" "$peer_yaml" "$public_ip" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$cert_yaml" "$addr" "$peer_yaml" "$public_ip" \
+  "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" \
   "$path" "$mode" "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES" "$origin_port"
         else
             printf 'mode: client
 transport: %s
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - addr: "%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 xhttp:
   path: "%s"
@@ -1907,7 +2193,7 @@ xhttp:
   socket_buf_bytes: %s
   allow_insecure_tls: %s
 
-' "$transport" "$psk" "$addr" "$CLIENT_CONN_POOL" "$path" "$mode" \
+' "$transport" "$psk" "$TUNNEL_LOG_LEVEL" "$addr" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$path" "$mode" \
   "$XHTTP_UP_MAX_BYTES" "$up_concurrency" "$XHTTP_BUFFER_BYTES" "$XHTTP_PROBE_MS" "$XHTTP_SOCKET_BUF_BYTES" "$insecure"
         fi
         build_dc_yaml; } > "$CONFIG"
@@ -1926,7 +2212,7 @@ write_server_config_https() {
   "mode": "server",
   "transport": "https",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -1942,12 +2228,12 @@ write_server_config_https() {
     "fake_domain": "%s",
     "path": "%s"
   },
-' "$psk" "$port" "$cert" "$key" "$ports_json" "$http_domain" "$http_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$cert" "$key" "$ports_json" "$http_domain" "$http_path"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: https
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: https
@@ -1959,7 +2245,7 @@ http_settings:
   fake_domain: "%s"
   path: "%s"
 
-' "$psk" "$port" "$cert" "$key" "$ports_yaml" "$http_domain" "$http_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$cert" "$key" "$ports_yaml" "$http_domain" "$http_path"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -1971,39 +2257,39 @@ write_client_config_https() {
   "mode": "client",
   "transport": "https",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "https",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "http_settings": {
     "fake_domain": "%s",
     "path": "%s"
   },
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$http_domain" "$http_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$http_domain" "$http_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: https
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: https
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 http_settings:
   fake_domain: "%s"
   path: "%s"
 
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$http_domain" "$http_path"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$http_domain" "$http_path"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -2019,7 +2305,7 @@ write_server_config_quantum() {
   "mode": "server",
   "transport": "quantum",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -2033,12 +2319,12 @@ write_server_config_quantum() {
     "mtu": %s,
     "block": "%s"%s
   },
-' "$psk" "$port" "$ports_json" "$mtu" "$block" "$(quantum_profile_json)"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_json" "$mtu" "$block" "$(quantum_profile_json)"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: quantum
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: quantum
@@ -2048,7 +2334,7 @@ quantum:
   mtu: %s
   block: "%s"%s
 
-' "$psk" "$port" "$ports_yaml" "$mtu" "$block" "$(quantum_profile_yaml)"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_yaml" "$mtu" "$block" "$(quantum_profile_yaml)"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -2060,38 +2346,38 @@ write_client_config_quantum() {
   "mode": "client",
   "transport": "quantum",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "quantum",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "quantum": {
     "mtu": %s,
     "block": "%s"%s
   },
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$mtu" "$block" "$(quantum_profile_json)"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$mtu" "$block" "$(quantum_profile_json)"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: quantum
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: quantum
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 quantum:
   mtu: %s
   block: "%s"%s
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$mtu" "$block" "$(quantum_profile_yaml)"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$mtu" "$block" "$(quantum_profile_yaml)"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -2107,7 +2393,7 @@ write_server_config_quantumplus() {
   "mode": "server",
   "transport": "quantum+",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "listeners": [
     {
       "addr": "0.0.0.0:%s",
@@ -2117,18 +2403,18 @@ write_server_config_quantumplus() {
       ]
     }
   ],
-' "$psk" "$port" "$ports_json"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_json"; build_socks5_json; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: server
 transport: "quantum+"
 psk: "%s"
-log_level: info
+log_level: %s
 listeners:
 - addr: "0.0.0.0:%s"
     transport: "quantum+"
     maps:
 %s
-' "$psk" "$port" "$ports_yaml"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$port" "$ports_yaml"; build_socks5_yaml; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -2140,30 +2426,30 @@ write_client_config_quantumplus() {
   "mode": "client",
   "transport": "quantum+",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "quantum+",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: "quantum+"
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: "quantum+"
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -2175,38 +2461,38 @@ write_client_config_http() {
   "mode": "client",
   "transport": "http",
   "psk": "%s",
-  "log_level": "info",
+  "log_level": "%s",
   "paths": [
     {
       "transport": "http",
       "addr": "%s:%s",
       "connection_pool": %s,
-      "retry_interval": 3,
-      "dial_timeout": 10
+      "retry_interval": %s,
+      "dial_timeout": %s
     }
   ],
   "http_settings": {
     "fake_domain": "%s",
     "path": "%s"
   },
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$http_domain" "$http_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$http_domain" "$http_path"; build_dc_json; printf '}\n'; } > "$CONFIG"
     else
         { printf 'mode: client
 transport: http
 psk: "%s"
-log_level: info
+log_level: %s
 paths:
 - transport: http
     addr: "%s:%s"
     connection_pool: %s
-    retry_interval: 3
-    dial_timeout: 10
+    retry_interval: %s
+    dial_timeout: %s
 
 http_settings:
   fake_domain: "%s"
   path: "%s"
 
-' "$psk" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$http_domain" "$http_path"; build_dc_yaml; } > "$CONFIG"
+' "$psk" "$TUNNEL_LOG_LEVEL" "$server_ip" "$server_port" "$CLIENT_CONN_POOL" "$TUNNEL_RETRY_INTERVAL" "$TUNNEL_DIAL_TIMEOUT" "$http_domain" "$http_path"; build_dc_yaml; } > "$CONFIG"
     fi
 }
 
@@ -2226,7 +2512,7 @@ write_server_config_tun() {
             printf '  "mode": "server",\n'
             printf '  "transport": "tun",\n'
             printf '  "psk": "%s",\n' "$psk"
-            printf '  "log_level": "info",\n'
+            printf '  "log_level": "%s",\n' "$TUNNEL_LOG_LEVEL"
             printf '  "listeners": [\n'
             printf '    {\n'
             printf '      "addr": "0.0.0.0:%s",\n' "$port"
@@ -2255,7 +2541,7 @@ write_server_config_tun() {
             [ "$dcpi" = "yes" ] && printf '    "dcpi_mode": true,\n'
             [ -n "$spoof_src" ] && printf '    "spoof_src_ip": "%s",\n' "$spoof_src"
             [ -n "$spoof_dst" ] && printf '    "spoof_dst_ip": "%s",\n' "$spoof_dst"
-            printf '    "sock_buf": %s\n' 0
+            printf '    "sock_buf": %s\n' "${IPX_SOCK_BUF:-4194304}"
             printf '  },\n'
             build_socks5_json
             build_dc_json
@@ -2266,7 +2552,7 @@ write_server_config_tun() {
             printf 'mode: server\n'
             printf 'transport: tun\n'
             printf 'psk: "%s"\n' "$psk"
-            printf 'log_level: info\n'
+            printf 'log_level: %s\n' "$TUNNEL_LOG_LEVEL"
             printf 'listeners:\n'
             printf '  - addr: "0.0.0.0:%s"\n' "$port"
             printf '    transport: tun\n'
@@ -2294,7 +2580,7 @@ write_server_config_tun() {
             [ "$dcpi" = "yes" ] && printf '  dcpi_mode: true\n'
             [ -n "$spoof_src" ] && printf '  spoof_src_ip: "%s"\n' "$spoof_src"
             [ -n "$spoof_dst" ] && printf '  spoof_dst_ip: "%s"\n' "$spoof_dst"
-            printf '  sock_buf: %s\n\n' 0
+            printf '  sock_buf: %s\n\n' "${IPX_SOCK_BUF:-4194304}"
             build_socks5_yaml
             build_dc_yaml
         } > "$CONFIG"
@@ -2313,12 +2599,12 @@ write_client_config_tun() {
             printf '  "mode": "client",\n'
             printf '  "transport": "tun",\n'
             printf '  "psk": "%s",\n' "$psk"
-            printf '  "log_level": "info",\n'
+            printf '  "log_level": "%s",\n' "$TUNNEL_LOG_LEVEL"
             printf '  "paths": [\n'
             printf '    {\n'
             printf '      "transport": "tun",\n'
             printf '      "addr": "%s:%s",\n' "$dst_ip" "$server_port"
-            printf '      "retry_interval": 3,\n'
+            printf '      "retry_interval": %s,\n' "$TUNNEL_RETRY_INTERVAL"
             printf '      "dial_timeout": 30\n'
             printf '    }\n'
             printf '  ],\n'
@@ -2341,7 +2627,7 @@ write_client_config_tun() {
             [ "$dcpi" = "yes" ] && printf '    "dcpi_mode": true,\n'
             [ -n "$spoof_src" ] && printf '    "spoof_src_ip": "%s",\n' "$spoof_src"
             [ -n "$spoof_dst" ] && printf '    "spoof_dst_ip": "%s",\n' "$spoof_dst"
-            printf '    "sock_buf": %s\n' 0
+            printf '    "sock_buf": %s\n' "${IPX_SOCK_BUF:-4194304}"
             printf '  },\n'
             build_dc_json
             printf '}\n'
@@ -2351,11 +2637,11 @@ write_client_config_tun() {
             printf 'mode: client\n'
             printf 'transport: tun\n'
             printf 'psk: "%s"\n' "$psk"
-            printf 'log_level: info\n'
+            printf 'log_level: %s\n' "$TUNNEL_LOG_LEVEL"
             printf 'paths:\n'
             printf '  - transport: tun\n'
             printf '    addr: "%s:%s"\n' "$dst_ip" "$server_port"
-            printf '    retry_interval: 3\n'
+            printf '    retry_interval: %s\n' "$TUNNEL_RETRY_INTERVAL"
             printf '    dial_timeout: 30\n\n'
             printf 'tun:\n'
             printf '  encapsulation: "%s"\n' "$encap"
@@ -2375,7 +2661,7 @@ write_client_config_tun() {
             [ "$dcpi" = "yes" ] && printf '  dcpi_mode: true\n'
             [ -n "$spoof_src" ] && printf '  spoof_src_ip: "%s"\n' "$spoof_src"
             [ -n "$spoof_dst" ] && printf '  spoof_dst_ip: "%s"\n' "$spoof_dst"
-            printf '  sock_buf: %s\n\n' 0
+            printf '  sock_buf: %s\n\n' "${IPX_SOCK_BUF:-4194304}"
             build_dc_yaml
         } > "$CONFIG"
     fi
@@ -2404,34 +2690,37 @@ install_service() {
         error "Invalid JSON configuration; service and config unchanged. Check quoted input values."
     fi
     rm -f "${CONFIG}.prev"
-    local extra_env=""
-    if [ -n "$SERVER_PUBLIC_IP" ]; then
-        extra_env="Environment=DC_SERVER_PUBLIC_IP=${SERVER_PUBLIC_IP}"
-    fi
-    cat > "$SERVICE_FILE" << EOF
-[Unit]
-Description=DaggerConnect Tunnel (${SERVICE_NAME})
-After=network-online.target
-Wants=network-online.target
-StartLimitIntervalSec=0
 
-[Service]
-Type=simple
-${extra_env}
-ExecStart=${LAUNCHER} -c ${CONFIG}
-Restart=always
-RestartSec=10
-RestartPreventExitStatus=78
-TimeoutStopSec=20
-KillSignal=SIGTERM
-LimitNOFILE=1048576
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=DaggerConnect
+    {
+        printf '[Unit]\n'
+        printf 'Description=DaggerConnect Tunnel (%s) [profile: %s]\n' "$SERVICE_NAME" "$TUNING_PROFILE"
+        printf 'After=network-online.target\n'
+        printf 'Wants=network-online.target\n'
+        printf 'StartLimitIntervalSec=0\n\n'
+        printf '[Service]\n'
+        printf 'Type=simple\n'
+        [ -n "$SERVER_PUBLIC_IP" ]  && printf 'Environment=DC_SERVER_PUBLIC_IP=%s\n' "$SERVER_PUBLIC_IP"
+        [ -n "$TUNING_GOGC" ]       && printf 'Environment=GOGC=%s\n' "$TUNING_GOGC"
+        [ -n "$TUNING_GOMEMLIMIT" ] && printf 'Environment=GOMEMLIMIT=%s\n' "$TUNING_GOMEMLIMIT"
+        [ -n "$TUNING_GOMAXPROCS" ] && printf 'Environment=GOMAXPROCS=%s\n' "$TUNING_GOMAXPROCS"
+        [ -n "$TUNING_NICE" ] && [ "$TUNING_NICE" != "0" ] && printf 'Nice=%s\n' "$TUNING_NICE"
+        printf 'ExecStart=%s -c %s\n' "$LAUNCHER" "$CONFIG"
+        printf 'Restart=always\n'
+        printf 'RestartSec=5\n'
+        printf 'RestartPreventExitStatus=78\n'
+        printf 'TimeoutStopSec=20\n'
+        printf 'KillSignal=SIGTERM\n'
+        printf 'LimitNOFILE=1048576\n'
+        printf 'LimitNPROC=infinity\n'
+        printf 'LimitMEMLOCK=infinity\n'
+        printf 'TasksMax=infinity\n'
+        printf 'StandardOutput=journal\n'
+        printf 'StandardError=journal\n'
+        printf 'SyslogIdentifier=DaggerConnect\n\n'
+        printf '[Install]\n'
+        printf 'WantedBy=multi-user.target\n'
+    } > "$SERVICE_FILE"
 
-[Install]
-WantedBy=multi-user.target
-EOF
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
     ok "Service installed: ${SERVICE_NAME}"
@@ -2478,25 +2767,13 @@ list_services() {
     printf '%s\n' "${found[@]}" | sort -u
 }
 
-ask_pair_profile_id() {
-    info "Match the profile ID on both ends; use a different ID for each tunnel."
-    while true; do
-        ask_required PAIR_PROFILE_ID "Pairing profile ID"
-        if [[ "$PAIR_PROFILE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]]; then
-            break
-        fi
-        warn "Use 1-64 ASCII letters, digits, dots, underscores or hyphens."
-    done
-}
-
 install_server() {
     hr "Install Server"
     ensure_launcher
     tune_network
     echo ""
 
-    ask_service_name
-    ask_pair_profile_id
+    generate_random_service_name server
     echo ""
 
     ask_server_public_ip
@@ -2506,16 +2783,12 @@ install_server() {
     select_transport_release server || return 1
     echo ""
 
-    if [ "$TRANSPORT" = "tun" ]; then
-        PORT="8443"
-    elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
-        :
-    else
-        ask_num_range PORT "Listen port" 8443 1 65535
-        echo ""
-    fi
+    PORT="${DEFAULT_TUNNEL_PORT}"
+    info "Tunnel Port  : ${PORT}  (fixed)"
+    echo ""
 
     ask_psk "PSK  (must match client)"
+    generate_pair_profile_id
     echo ""
 
     case "$TRANSPORT" in
@@ -2534,16 +2807,11 @@ install_server() {
             if [ "$TRANSPORT" = "xhttps" ]; then
                 ask_xhttp_cdn server
             else
-                XHTTP_CDN="false"; XHTTP_CDN_HOST=""; XHTTP_CDN_PORT="80"
-                XHTTP_CDN_IPS=""; XHTTP_INSECURE="true"; XHTTP_ORIGIN_PORT="8443"
-                XHTTP_PEER_IP=""; XHTTP_PUBLIC_IP=""; XHTTP_CDN_POOL="6"
+                XHTTP_CDN="false"; XHTTP_CDN_HOST=""; XHTTP_CDN_PORT="${DEFAULT_TUNNEL_PORT}"
+                XHTTP_CDN_IPS=""; XHTTP_INSECURE="true"; XHTTP_ORIGIN_PORT="${DEFAULT_TUNNEL_PORT}"
+                XHTTP_PEER_IP=""; XHTTP_PUBLIC_IP=""
             fi
-            if [ "$XHTTP_CDN" = "true" ]; then
-                PORT="$XHTTP_CDN_PORT"
-            else
-                echo ""
-                ask_num_range PORT "Listen port" 8443 1 65535
-            fi
+            PORT="${DEFAULT_TUNNEL_PORT}"
             echo ""
             ;;
         quantum)
@@ -2592,9 +2860,8 @@ install_server() {
 
     ask_socks5
     ask_virtual_ip server
-    echo ""
 
-    info "Bandwidth, buffers, windows, carrier counts : automatic (the core measures the path)"
+    ask_tuning_profile
     echo ""
 
     config_write_begin
@@ -2626,21 +2893,23 @@ install_server() {
 
     show_install_result Server
     echo ""
-    echo -e "  Service   : ${BOLD}${SERVICE_NAME}${NC}"
-    echo -e "  Binary    : ${BOLD}${LAUNCHER}${NC}"
-    echo -e "  Version   : ${BOLD}${VERSION} (${CHANNEL})${NC}"
-    echo -e "  Public IP : ${BOLD}${SERVER_PUBLIC_IP}${NC}"
-    echo -e "  Transport : ${BOLD}${TRANSPORT}${NC}"
-    echo -e "  Port      : ${BOLD}${PORT}${NC}"
+    echo -e "  Service    : ${BOLD}${SERVICE_NAME}${NC}"
+    echo -e "  Profile ID : ${BOLD}${PAIR_PROFILE_ID}${NC}"
+    echo -e "  Tuning     : ${BOLD}${TUNING_PROFILE}${NC}  ${DIM}(uncapped bandwidth)${NC}"
+    echo -e "  Binary     : ${BOLD}${LAUNCHER}${NC}"
+    echo -e "  Version    : ${BOLD}${VERSION} (${CHANNEL})${NC}"
+    echo -e "  Public IP  : ${BOLD}${SERVER_PUBLIC_IP}${NC}"
+    echo -e "  Transport  : ${BOLD}${TRANSPORT}${NC}"
+    echo -e "  Port       : ${BOLD}${PORT}${NC}"
     show_new_transport_summary server
-    echo "  PSK       : saved in config"
-    [ "$TRANSPORT" = "ws"  ] && echo -e "  WS Path   : ${BOLD}${WS_PATH}${NC}"
+    echo "  PSK        : saved in config"
+    [ "$TRANSPORT" = "ws"  ] && echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
     if [ "$TRANSPORT" = "wss" ]; then
-        echo -e "  WS Path   : ${BOLD}${WS_PATH}${NC}"
-        echo -e "  SSL Mode  : ${BOLD}${SSL_MODE}${NC}"
-        [ "$SSL_MODE" = "auto" ] && echo -e "  Domain    : ${BOLD}${DOMAIN}${NC}"
-        echo -e "  Cert      : ${BOLD}${CERT_FILE}${NC}"
-        echo -e "  Key       : ${BOLD}${KEY_FILE}${NC}"
+        echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
+        echo -e "  SSL Mode   : ${BOLD}${SSL_MODE}${NC}"
+        [ "$SSL_MODE" = "auto" ] && echo -e "  Domain     : ${BOLD}${DOMAIN}${NC}"
+        echo -e "  Cert       : ${BOLD}${CERT_FILE}${NC}"
+        echo -e "  Key        : ${BOLD}${KEY_FILE}${NC}"
     fi
     if [ "$TRANSPORT" = "http" ]; then
         echo -e "  Fake Domain : ${BOLD}${HTTP_DOMAIN}${NC}"
@@ -2655,45 +2924,45 @@ install_server() {
         echo -e "  Key         : ${BOLD}${KEY_FILE}${NC}"
     fi
     if [ "$TRANSPORT" = "quantum" ]; then
-        echo -e "  Interface : ${BOLD}auto-detect${NC}"
-        echo -e "  MTU       : ${BOLD}${QM_MTU}${NC}"
-        echo -e "  Block     : ${BOLD}${QM_BLOCK}${NC}"
+        echo -e "  Interface  : ${BOLD}auto-detect${NC}"
+        echo -e "  MTU        : ${BOLD}${QM_MTU}${NC}"
+        echo -e "  Block      : ${BOLD}${QM_BLOCK}${NC}"
         if [ "${QM_PROFILE:-}" = gaming ]; then
-            echo -e "  Profile   : ${BOLD}gaming${NC}  ${DIM}(set it on both endpoints)${NC}"
+            echo -e "  Profile    : ${BOLD}gaming${NC}  ${DIM}(set it on both endpoints)${NC}"
         fi
     fi
     show_firewall_note "$PORT"
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
-        echo -e "  URL path  : ${BOLD}${XHTTP_PATH}${NC}  ${DIM}(the other side must use the same one)${NC}"
+        echo -e "  URL path   : ${BOLD}${XHTTP_PATH}${NC}  ${DIM}(the other side must use the same one)${NC}"
         if [ "$XHTTP_CDN" = "true" ]; then
-            echo -e "  Cloudflare: ${BOLD}on — this side dials OUT${NC}"
-            echo -e "  Domain    : ${BOLD}${XHTTP_CDN_HOST}${NC}  ${DIM}(this is what decides where traffic goes)${NC}"
-            echo -e "  CF port   : ${BOLD}${XHTTP_CDN_PORT}${NC}"
-            echo -e "  Edge IPs  : ${BOLD}${XHTTP_CDN_IPS}${NC}  ${DIM}(tried in this order)${NC}"
+            echo -e "  Cloudflare : ${BOLD}on — this side dials OUT${NC}"
+            echo -e "  Domain     : ${BOLD}${XHTTP_CDN_HOST}${NC}  ${DIM}(this is what decides where traffic goes)${NC}"
+            echo -e "  CF port    : ${BOLD}${XHTTP_CDN_PORT}${NC}"
+            echo -e "  Edge IPs   : ${BOLD}${XHTTP_CDN_IPS}${NC}  ${DIM}(tried in this order)${NC}"
             echo -e "  ${DIM}Nothing needs opening in this firewall — this side only dials out.${NC}"
             echo -e "  ${DIM}The far side must be running and reachable through Cloudflare.${NC}"
         fi
         if [ "$TRANSPORT" = "xhttps" ] && [ "$XHTTP_CDN" != "true" ]; then
-            echo -e "  SSL Mode  : ${BOLD}${SSL_MODE}${NC}"
-            [ "$SSL_MODE" = "auto" ] && echo -e "  Domain    : ${BOLD}${DOMAIN}${NC}"
-            echo -e "  Cert      : ${BOLD}${CERT_FILE}${NC}"
+            echo -e "  SSL Mode   : ${BOLD}${SSL_MODE}${NC}"
+            [ "$SSL_MODE" = "auto" ] && echo -e "  Domain     : ${BOLD}${DOMAIN}${NC}"
+            echo -e "  Cert       : ${BOLD}${CERT_FILE}${NC}"
         fi
     fi
     if [ "$TRANSPORT" = "tun" ]; then
-        echo -e "  Encap     : ${BOLD}${TUN_ENCAP}${NC}"
-        echo -e "  Profile   : ${BOLD}${TUN_PROFILE}${NC}"
-        echo -e "  TUN Local : ${BOLD}${TUN_LOCAL_ADDR}${NC}"
-        echo -e "  TUN Peer  : ${BOLD}${TUN_REMOTE_ADDR}${NC}"
-        echo -e "  Wire IP   : ${BOLD}${TUN_LOCAL_IP} -> ${TUN_PEER_IP}${NC}"
-        echo -e "  Device    : ${BOLD}${TUN_NAME}${NC}"
+        echo -e "  Encap      : ${BOLD}${TUN_ENCAP}${NC}"
+        echo -e "  Profile    : ${BOLD}${TUN_PROFILE}${NC}"
+        echo -e "  TUN Local  : ${BOLD}${TUN_LOCAL_ADDR}${NC}"
+        echo -e "  TUN Peer   : ${BOLD}${TUN_REMOTE_ADDR}${NC}"
+        echo -e "  Wire IP    : ${BOLD}${TUN_LOCAL_IP} -> ${TUN_PEER_IP}${NC}"
+        echo -e "  Device     : ${BOLD}${TUN_NAME}${NC}"
     fi
     if [ "$SOCKS5_ENABLED" = "true" ]; then
-        echo -e "  SOCKS5    : ${BOLD}${SOCKS5_BIND}${NC}"
+        echo -e "  SOCKS5     : ${BOLD}${SOCKS5_BIND}${NC}"
     fi
     show_virtual_ip_summary
-    echo -e "  Config    : ${BOLD}${CONFIG}${NC}"
+    echo -e "  Config     : ${BOLD}${CONFIG}${NC}"
     echo ""
-    echo -e "  Logs      : journalctl -u ${SERVICE_NAME} -f"
+    echo -e "  Logs       : journalctl -u ${SERVICE_NAME} -f"
     echo ""
 }
 
@@ -2704,29 +2973,27 @@ install_client() {
     tune_network
     echo ""
 
-    ask_service_name
-    ask_pair_profile_id
+    generate_random_service_name client
     echo ""
 
     ask_transport
     select_transport_release client || return 1
     echo ""
 
-    if [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ]; then
-        ask_connection_pool
-    fi
+    SERVER_PORT="${DEFAULT_TUNNEL_PORT}"
 
     if [ "$TRANSPORT" = "tun" ]; then
-        SERVER_PORT="8443"
+        info "Tunnel Port  : ${SERVER_PORT}  (fixed)"
     elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
-        :
+        info "Tunnel Port  : ${SERVER_PORT}  (fixed)"
     else
-        [ "$TRANSPORT" = "dc6" ] && info "Enter the server's IPv4 and tunnel port here. IPv6 is requested separately."
+        [ "$TRANSPORT" = "dc6" ] && info "Enter the server's IPv4 here (port ${DEFAULT_TUNNEL_PORT} is fixed). IPv6 is requested separately."
         ask_server_endpoint
         echo ""
     fi
 
     ask_psk "PSK  (must match server)"
+    generate_pair_profile_id
     echo ""
 
     case "$TRANSPORT" in
@@ -2745,9 +3012,9 @@ install_client() {
             if [ "$TRANSPORT" = "xhttps" ]; then
                 ask_xhttp_cdn client
             else
-                XHTTP_CDN="false"; XHTTP_CDN_HOST=""; XHTTP_CDN_PORT="80"
-                XHTTP_CDN_IPS=""; XHTTP_INSECURE="true"; XHTTP_ORIGIN_PORT="8443"
-                XHTTP_PEER_IP=""; XHTTP_PUBLIC_IP=""; XHTTP_CDN_POOL="6"
+                XHTTP_CDN="false"; XHTTP_CDN_HOST=""; XHTTP_CDN_PORT="${DEFAULT_TUNNEL_PORT}"
+                XHTTP_CDN_IPS=""; XHTTP_INSECURE="true"; XHTTP_ORIGIN_PORT="${DEFAULT_TUNNEL_PORT}"
+                XHTTP_PEER_IP=""; XHTTP_PUBLIC_IP=""
             fi
             if [ "$XHTTP_CDN" = "true" ]; then
                 echo ""
@@ -2767,15 +3034,13 @@ install_client() {
                 echo ""
                 ok "Client IP : ${XHTTP_PUBLIC_IP:-not stated}"
                 ok "Server IP : ${SERVER_IP}"
-                SERVER_PORT="$XHTTP_ORIGIN_PORT"
-                CLIENT_CONN_POOL=6
+                SERVER_PORT="${DEFAULT_TUNNEL_PORT}"
 
                 echo ""
                 echo -e "  ${BOLD}Certificate for Cloudflare to connect to${NC}"
                 ask_ssl_cert
             else
                 echo ""
-                ask_connection_pool
                 ask_server_endpoint
             fi
             echo ""
@@ -2820,9 +3085,8 @@ install_client() {
     fi
 
     ask_virtual_ip client
-    echo ""
 
-    info "Bandwidth, buffers, windows, carrier counts : automatic (the core measures the path)"
+    ask_tuning_profile
     echo ""
 
     config_write_begin
@@ -2854,20 +3118,22 @@ install_client() {
 
     show_install_result Client
     echo ""
-    echo -e "  Service   : ${BOLD}${SERVICE_NAME}${NC}"
-    echo -e "  Binary    : ${BOLD}${LAUNCHER}${NC}"
-    echo -e "  Version   : ${BOLD}${VERSION} (${CHANNEL})${NC}"
-    echo -e "  Transport : ${BOLD}${TRANSPORT}${NC}"
+    echo -e "  Service    : ${BOLD}${SERVICE_NAME}${NC}"
+    echo -e "  Profile ID : ${BOLD}${PAIR_PROFILE_ID}${NC}"
+    echo -e "  Tuning     : ${BOLD}${TUNING_PROFILE}${NC}  ${DIM}(uncapped bandwidth)${NC}"
+    echo -e "  Binary     : ${BOLD}${LAUNCHER}${NC}"
+    echo -e "  Version    : ${BOLD}${VERSION} (${CHANNEL})${NC}"
+    echo -e "  Transport  : ${BOLD}${TRANSPORT}${NC}"
     if [ "$TRANSPORT" = "tun" ]; then
-        echo -e "  Server    : ${BOLD}${TUN_PEER_IP}${NC}  ${DIM}(tun — no listen port)${NC}"
+        echo -e "  Server     : ${BOLD}${TUN_PEER_IP}${NC}  ${DIM}(tun — fixed port ${SERVER_PORT})${NC}"
     else
-        echo -e "  Server    : ${BOLD}${SERVER_IP}:${SERVER_PORT}${NC}"
+        echo -e "  Server     : ${BOLD}${SERVER_IP}:${SERVER_PORT}${NC}"
     fi
     show_new_transport_summary client
-    echo "  PSK       : saved in config"
-    [ "$TRANSPORT" = "ws"  ] && echo -e "  WS Path   : ${BOLD}${WS_PATH}${NC}"
+    echo "  PSK        : saved in config"
+    [ "$TRANSPORT" = "ws"  ] && echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
     if [ "$TRANSPORT" = "wss" ]; then
-        echo -e "  WS Path   : ${BOLD}${WS_PATH}${NC}"
+        echo -e "  WS Path    : ${BOLD}${WS_PATH}${NC}"
     fi
     if [ "$TRANSPORT" = "http" ]; then
         echo -e "  Fake Domain : ${BOLD}${HTTP_DOMAIN}${NC}"
@@ -2878,29 +3144,29 @@ install_client() {
         echo -e "  Fake Path   : ${BOLD}${HTTP_PATH}${NC}"
     fi
     if [ "$TRANSPORT" = "quantum" ]; then
-        echo -e "  Interface : ${BOLD}auto-detect${NC}"
-        echo -e "  MTU       : ${BOLD}${QM_MTU}${NC}"
-        echo -e "  Block     : ${BOLD}${QM_BLOCK}${NC}"
+        echo -e "  Interface  : ${BOLD}auto-detect${NC}"
+        echo -e "  MTU        : ${BOLD}${QM_MTU}${NC}"
+        echo -e "  Block      : ${BOLD}${QM_BLOCK}${NC}"
         if [ "${QM_PROFILE:-}" = gaming ]; then
-            echo -e "  Profile   : ${BOLD}gaming${NC}  ${DIM}(set it on both endpoints)${NC}"
+            echo -e "  Profile    : ${BOLD}gaming${NC}  ${DIM}(set it on both endpoints)${NC}"
         fi
     fi
     if [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
-        echo -e "  URL path  : ${BOLD}${XHTTP_PATH}${NC}"
-        echo -e "  Upload    : ${BOLD}${XHTTP_MODE}${NC}"
+        echo -e "  URL path   : ${BOLD}${XHTTP_PATH}${NC}"
+        echo -e "  Upload     : ${BOLD}${XHTTP_MODE}${NC}"
         if [ "$XHTTP_CDN" = "true" ]; then
-            echo -e "  Route     : ${BOLD}Cloudflare — this side is the ORIGIN${NC}"
-            echo -e "  Waiting on: ${BOLD}0.0.0.0:${XHTTP_ORIGIN_PORT}${NC}"
+            echo -e "  Route      : ${BOLD}Cloudflare — this side is the ORIGIN${NC}"
+            echo -e "  Waiting on : ${BOLD}0.0.0.0:${XHTTP_ORIGIN_PORT}${NC}"
             echo ""
             warn "Point the proxied DNS record here and allow TCP ${XHTTP_ORIGIN_PORT}."
         else
-            echo -e "  Route     : ${BOLD}direct to the server${NC}"
+            echo -e "  Route      : ${BOLD}direct to the server${NC}"
         fi
     fi
     show_virtual_ip_summary
-    echo -e "  Config    : ${BOLD}${CONFIG}${NC}"
+    echo -e "  Config     : ${BOLD}${CONFIG}${NC}"
     echo ""
-    echo -e "  Logs      : journalctl -u ${SERVICE_NAME} -f"
+    echo -e "  Logs       : journalctl -u ${SERVICE_NAME} -f"
     echo ""
 }
 
@@ -3315,7 +3581,7 @@ linktest_menu() {
 
 show_banner() {
     echo ""
-    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5 (Offline)${NC}"
+    echo -e "  ${CYAN}${BOLD}DaggerConnect Installer v5 (Offline - Uncapped)${NC}"
     echo ""
 }
 
