@@ -17,6 +17,7 @@ LAUNCHER_LINK="/usr/local/bin/DaggerLauncher"
 BINARY_ZIP_URL="https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-free-linux-amd64.zip"
 OFFLINE_VERSION="v5.0.0"
 DEFAULT_TUNNEL_PORT="2053"
+SYSCTL_TUNING_FILE="/etc/sysctl.d/99-daggerconnect-tuning.conf"
 
 case "$(uname -m)" in
     x86_64|amd64) LAUNCHER_ARCH="amd64"; LAUNCHER_ELF_MACHINE="3e00" ;;
@@ -763,7 +764,7 @@ ask_ssl_cert() {
 
 apply_sysctl_tuning() {
     local profile="$1"
-    local sysctl_file="/etc/sysctl.d/99-daggerconnect-tuning.conf"
+    local sysctl_file="${SYSCTL_TUNING_FILE}"
     local cc="cubic"
 
     modprobe tcp_bbr >/dev/null 2>&1 || true
@@ -3233,7 +3234,7 @@ uninstall() {
         svc_name="${svc%.service}"
         systemctl stop    "$svc_name" 2>/dev/null || true
         systemctl disable "$svc_name" 2>/dev/null || true
-        rm -f "/etc/systemd/system/${svc_name}.service"
+        rm -f "/etc/systemd/system/${svc_name}.service" "/etc/systemd/system/${svc_name}.service.bak"
         cfg_json="${CONFIG_DIR}/${svc_name}.json"
         cfg_yaml="${CONFIG_DIR}/${svc_name}.yaml"
         [ -f "$cfg_json" ] && rm -f "$cfg_json" && ok "Removed config: ${cfg_json}"
@@ -3268,9 +3269,14 @@ pick_service() {
 
     echo -e "  ${BOLD}Available services:${NC}"
     for i in "${!SERVICES[@]}"; do
-        local st="stopped"
+        local st="stopped" prof=""
         systemctl is-active --quiet "${SERVICES[$i]}" && st="${GREEN}running${NC}" || st="${RED}stopped${NC}"
-        echo -e "    $((i+1)))  ${SERVICES[$i]}   [${st}]"
+        prof=$(sed -n 's/^Description=.*\[profile: \([^]]*\)\].*/\1/p' "/etc/systemd/system/${SERVICES[$i]}" 2>/dev/null | head -1)
+        if [ -n "$prof" ]; then
+            echo -e "    $((i+1)))  ${SERVICES[$i]}   [${st}]   ${DIM}(profile: ${prof})${NC}"
+        else
+            echo -e "    $((i+1)))  ${SERVICES[$i]}   [${st}]"
+        fi
     done
     echo ""
     ask_num_range IDX "$prompt" 1 1 "${#SERVICES[@]}"
@@ -3333,6 +3339,357 @@ service_control() {
         0|"") return 0 ;;
         *) warn "Invalid action." ;;
     esac
+}
+
+apply_tuning_to_existing_service() {
+    local svc_unit="$1"
+    local svc="${svc_unit%.service}"
+    local svc_file="/etc/systemd/system/${svc_unit}"
+
+    local cfg
+    cfg=$(sed -n 's/^ExecStart=.* -c //p' "$svc_file" 2>/dev/null | head -1)
+    cfg="${cfg#\"}"
+    cfg="${cfg%\"}"
+    if [ ! -f "$cfg" ]; then
+        cfg=""
+        [ -f "${CONFIG_DIR}/${svc}.json" ] && cfg="${CONFIG_DIR}/${svc}.json"
+        [ -z "$cfg" ] && [ -f "${CONFIG_DIR}/${svc}.yaml" ] && cfg="${CONFIG_DIR}/${svc}.yaml"
+    fi
+    if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
+        warn "No config file found for ${svc}; skipping."
+        return 1
+    fi
+
+    local cur_profile svc_transport
+    cur_profile=$(sed -n 's/^Description=.*\[profile: \([^]]*\)\].*/\1/p' "$svc_file" 2>/dev/null | head -1)
+    [ -z "$cur_profile" ] && cur_profile="default/unknown"
+
+    if [[ "$cfg" == *.json ]]; then
+        svc_transport=$(python3 - "$cfg" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        print(json.load(f).get("transport", ""))
+except Exception:
+    print("")
+PY
+        )
+    else
+        svc_transport=$(sed -n 's/^transport:[[:space:]]*"\?\([^"[:space:]]*\)"\?.*/\1/p' "$cfg" 2>/dev/null | head -1)
+    fi
+
+    cp -p "$cfg" "${cfg}.bak" 2>/dev/null || true
+    cp -p "$svc_file" "${svc_file}.bak" 2>/dev/null || true
+
+    if [[ "$cfg" == *.json ]]; then
+        if ! TUNING_PROFILE="$TUNING_PROFILE" \
+             TUNNEL_LOG_LEVEL="$TUNNEL_LOG_LEVEL" \
+             CLIENT_CONN_POOL="$CLIENT_CONN_POOL" \
+             XHTTP_CDN_POOL="$XHTTP_CDN_POOL" \
+             TUNNEL_RETRY_INTERVAL="$TUNNEL_RETRY_INTERVAL" \
+             TUNNEL_DIAL_TIMEOUT="$TUNNEL_DIAL_TIMEOUT" \
+             XHTTP_UP_MAX_BYTES="$XHTTP_UP_MAX_BYTES" \
+             XHTTP_UP_CONCURRENCY="$XHTTP_UP_CONCURRENCY" \
+             XHTTP_BUFFER_BYTES="$XHTTP_BUFFER_BYTES" \
+             XHTTP_PROBE_MS="$XHTTP_PROBE_MS" \
+             XHTTP_SOCKET_BUF_BYTES="$XHTTP_SOCKET_BUF_BYTES" \
+             IPX_SOCK_BUF="$IPX_SOCK_BUF" \
+             VIP_MTU="$VIP_MTU" \
+             python3 - "$cfg" <<'PY'
+import json, os, sys
+
+cfg_path = sys.argv[1]
+with open(cfg_path, encoding="utf-8") as f:
+    doc = json.load(f)
+
+profile = os.environ["TUNING_PROFILE"]
+transport = doc.get("transport", "")
+doc["log_level"] = os.environ["TUNNEL_LOG_LEVEL"]
+
+xhttp_cdn_enabled = isinstance(doc.get("xhttp"), dict) and isinstance(doc["xhttp"].get("cdn"), dict) and bool(doc["xhttp"]["cdn"].get("enabled"))
+
+if isinstance(doc.get("paths"), list):
+    for p in doc["paths"]:
+        if not isinstance(p, dict):
+            continue
+        p["retry_interval"] = int(os.environ["TUNNEL_RETRY_INTERVAL"])
+        p_tr = p.get("transport", transport)
+        if p_tr != "tun":
+            p["dial_timeout"] = int(os.environ["TUNNEL_DIAL_TIMEOUT"])
+            if not xhttp_cdn_enabled:
+                p["connection_pool"] = int(os.environ["CLIENT_CONN_POOL"])
+
+if isinstance(doc.get("listeners"), list):
+    for l in doc["listeners"]:
+        if isinstance(l, dict) and "connection_pool" in l:
+            l["connection_pool"] = int(os.environ["XHTTP_CDN_POOL"])
+
+if isinstance(doc.get("xhttp"), dict):
+    xh = doc["xhttp"]
+    xh["up_max_bytes"] = int(os.environ["XHTTP_UP_MAX_BYTES"])
+    xh["up_concurrency"] = int(os.environ["XHTTP_UP_CONCURRENCY"])
+    xh["buffer_bytes"] = int(os.environ["XHTTP_BUFFER_BYTES"])
+    xh["probe_ms"] = int(os.environ["XHTTP_PROBE_MS"])
+    xh["socket_buf_bytes"] = int(os.environ["XHTTP_SOCKET_BUF_BYTES"])
+
+if isinstance(doc.get("ipx"), dict):
+    doc["ipx"]["sock_buf"] = int(os.environ["IPX_SOCK_BUF"])
+
+if isinstance(doc.get("virtual_ip"), dict) and doc["virtual_ip"].get("enabled"):
+    doc["virtual_ip"]["mtu"] = int(os.environ["VIP_MTU"])
+
+if transport == "quantum" and isinstance(doc.get("quantum"), dict):
+    if profile == "gaming":
+        doc["quantum"]["profile"] = "gaming"
+    elif doc["quantum"].get("profile") == "gaming":
+        doc["quantum"].pop("profile", None)
+
+tmp = cfg_path + ".tuning.tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+os.replace(tmp, cfg_path)
+PY
+        then
+            warn "Failed to update JSON config for ${svc}; restoring backup."
+            [ -f "${cfg}.bak" ] && cp -p "${cfg}.bak" "$cfg"
+            return 1
+        fi
+    else
+        if ! TUNING_PROFILE="$TUNING_PROFILE" \
+             TUNNEL_LOG_LEVEL="$TUNNEL_LOG_LEVEL" \
+             CLIENT_CONN_POOL="$CLIENT_CONN_POOL" \
+             TUNNEL_RETRY_INTERVAL="$TUNNEL_RETRY_INTERVAL" \
+             TUNNEL_DIAL_TIMEOUT="$TUNNEL_DIAL_TIMEOUT" \
+             XHTTP_UP_MAX_BYTES="$XHTTP_UP_MAX_BYTES" \
+             XHTTP_UP_CONCURRENCY="$XHTTP_UP_CONCURRENCY" \
+             XHTTP_BUFFER_BYTES="$XHTTP_BUFFER_BYTES" \
+             XHTTP_PROBE_MS="$XHTTP_PROBE_MS" \
+             XHTTP_SOCKET_BUF_BYTES="$XHTTP_SOCKET_BUF_BYTES" \
+             IPX_SOCK_BUF="$IPX_SOCK_BUF" \
+             python3 - "$cfg" <<'PY'
+import os, re, sys
+
+cfg_path = sys.argv[1]
+with open(cfg_path, encoding="utf-8") as f:
+    text = f.read()
+
+replacements = [
+    (r'(?m)^(\s*log_level:\s*).*$', r'\g<1>' + os.environ["TUNNEL_LOG_LEVEL"]),
+    (r'(?m)^(\s*connection_pool:\s*).*$', r'\g<1>' + os.environ["CLIENT_CONN_POOL"]),
+    (r'(?m)^(\s*retry_interval:\s*).*$', r'\g<1>' + os.environ["TUNNEL_RETRY_INTERVAL"]),
+    (r'(?m)^(\s*dial_timeout:\s*).*$', r'\g<1>' + os.environ["TUNNEL_DIAL_TIMEOUT"]),
+    (r'(?m)^(\s*up_max_bytes:\s*).*$', r'\g<1>' + os.environ["XHTTP_UP_MAX_BYTES"]),
+    (r'(?m)^(\s*up_concurrency:\s*).*$', r'\g<1>' + os.environ["XHTTP_UP_CONCURRENCY"]),
+    (r'(?m)^(\s*buffer_bytes:\s*).*$', r'\g<1>' + os.environ["XHTTP_BUFFER_BYTES"]),
+    (r'(?m)^(\s*probe_ms:\s*).*$', r'\g<1>' + os.environ["XHTTP_PROBE_MS"]),
+    (r'(?m)^(\s*socket_buf_bytes:\s*).*$', r'\g<1>' + os.environ["XHTTP_SOCKET_BUF_BYTES"]),
+    (r'(?m)^(\s*sock_buf:\s*).*$', r'\g<1>' + os.environ["IPX_SOCK_BUF"]),
+]
+for pat, rep in replacements:
+    text = re.sub(pat, rep, text)
+
+tmp = cfg_path + ".tuning.tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(text)
+os.replace(tmp, cfg_path)
+PY
+        then
+            warn "Failed to update YAML config for ${svc}; restoring backup."
+            [ -f "${cfg}.bak" ] && cp -p "${cfg}.bak" "$cfg"
+            return 1
+        fi
+    fi
+
+    if ! SVC_NAME="$svc" \
+         TUNING_PROFILE="$TUNING_PROFILE" \
+         TUNING_GOGC="$TUNING_GOGC" \
+         TUNING_GOMEMLIMIT="$TUNING_GOMEMLIMIT" \
+         TUNING_GOMAXPROCS="$TUNING_GOMAXPROCS" \
+         TUNING_NICE="$TUNING_NICE" \
+         python3 - "$svc_file" <<'PY'
+import os, sys
+
+svc_path = sys.argv[1]
+svc_name = os.environ["SVC_NAME"]
+profile = os.environ["TUNING_PROFILE"]
+gogc = os.environ.get("TUNING_GOGC", "")
+gomem = os.environ.get("TUNING_GOMEMLIMIT", "")
+gomax = os.environ.get("TUNING_GOMAXPROCS", "")
+nice = os.environ.get("TUNING_NICE", "0")
+
+with open(svc_path, encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+drop_prefixes = (
+    "Environment=GOGC=",
+    "Environment=GOMEMLIMIT=",
+    "Environment=GOMAXPROCS=",
+    "Nice=",
+    "LimitNOFILE=",
+    "LimitNPROC=",
+    "LimitMEMLOCK=",
+    "TasksMax=",
+)
+
+tuning_lines = []
+if gogc:
+    tuning_lines.append(f"Environment=GOGC={gogc}")
+if gomem:
+    tuning_lines.append(f"Environment=GOMEMLIMIT={gomem}")
+if gomax:
+    tuning_lines.append(f"Environment=GOMAXPROCS={gomax}")
+if nice and nice != "0":
+    tuning_lines.append(f"Nice={nice}")
+
+limit_lines = [
+    "LimitNOFILE=1048576",
+    "LimitNPROC=infinity",
+    "LimitMEMLOCK=infinity",
+    "TasksMax=infinity",
+]
+
+out = []
+inserted_tuning = False
+inserted_limits = False
+desc_updated = False
+
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("Description="):
+        out.append(f"Description=DaggerConnect Tunnel ({svc_name}) [profile: {profile}]")
+        desc_updated = True
+        continue
+    if any(stripped.startswith(p) for p in drop_prefixes):
+        continue
+    if stripped.startswith("ExecStart=") and not inserted_tuning:
+        out.extend(tuning_lines)
+        inserted_tuning = True
+        out.append(line)
+        out.extend(limit_lines)
+        inserted_limits = True
+        continue
+    out.append(line)
+
+if not desc_updated:
+    out.insert(1 if out and out[0].strip() == "[Unit]" else 0,
+               f"Description=DaggerConnect Tunnel ({svc_name}) [profile: {profile}]")
+if not inserted_tuning:
+    out.extend(tuning_lines)
+if not inserted_limits:
+    out.extend(limit_lines)
+
+tmp = svc_path + ".tuning.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, svc_path)
+PY
+    then
+        warn "Failed to update systemd unit for ${svc}; restoring backups."
+        [ -f "${cfg}.bak" ] && cp -p "${cfg}.bak" "$cfg"
+        [ -f "${svc_file}.bak" ] && cp -p "${svc_file}.bak" "$svc_file"
+        return 1
+    fi
+
+    step "Reloading systemd and restarting ${svc} ..."
+    systemctl daemon-reload
+    systemctl restart "${svc}"
+
+    local waited=0
+    while [ "$waited" -lt 8 ]; do
+        sleep 1
+        waited=$((waited + 1))
+        systemctl is-active --quiet "${svc}" || break
+    done
+
+    if systemctl is-active --quiet "${svc}"; then
+        ok "${svc} (${svc_transport:-unknown}) is running with profile: ${TUNING_PROFILE} (was: ${cur_profile})"
+        if [ "$svc_transport" = "quantum" ] && { [ "$TUNING_PROFILE" = "gaming" ] || [ "$cur_profile" = "gaming" ]; }; then
+            warn "Quantum gaming profile changed on ${svc}: make sure the OTHER server uses the same profile."
+        fi
+        return 0
+    else
+        warn "${svc} failed to start after applying ${TUNING_PROFILE}. Recent logs:"
+        journalctl -u "${svc}" -n 20 --no-pager
+        echo ""
+        ask REVERT "Restore previous backup for ${svc} and restart? (y/n)" "y"
+        if [ "$REVERT" = "y" ] || [ "$REVERT" = "Y" ]; then
+            [ -f "${cfg}.bak" ] && cp -p "${cfg}.bak" "$cfg"
+            [ -f "${svc_file}.bak" ] && cp -p "${svc_file}.bak" "$svc_file"
+            if [ -f "${SYSCTL_TUNING_FILE}.bak" ]; then
+                cp -p "${SYSCTL_TUNING_FILE}.bak" "${SYSCTL_TUNING_FILE}"
+                sysctl -e -p "${SYSCTL_TUNING_FILE}" >/dev/null 2>&1 || true
+            fi
+            systemctl daemon-reload
+            systemctl restart "${svc}"
+            sleep 2
+            if systemctl is-active --quiet "${svc}"; then
+                ok "Reverted ${svc} to previous configuration and service is running."
+            else
+                warn "${svc} still did not start after revert — check: journalctl -u ${svc}"
+            fi
+        fi
+        return 1
+    fi
+}
+
+change_tuning_profile() {
+    hr "Change Tuning Profile"
+    echo ""
+
+    mapfile -t SERVICES < <(list_services)
+    if [ ${#SERVICES[@]} -eq 0 ]; then
+        warn "No DaggerConnect services found."
+        return 0
+    fi
+
+    local -a TARGETS=()
+    if [ ${#SERVICES[@]} -eq 1 ]; then
+        TARGETS=("${SERVICES[0]}")
+        local prof
+        prof=$(sed -n 's/^Description=.*\[profile: \([^]]*\)\].*/\1/p' "/etc/systemd/system/${SERVICES[0]}" 2>/dev/null | head -1)
+        info "Service         : ${SERVICES[0]}"
+        info "Current Profile : ${prof:-default/unknown}"
+    else
+        echo -e "  ${BOLD}Available services:${NC}"
+        for i in "${!SERVICES[@]}"; do
+            local st="stopped" prof=""
+            systemctl is-active --quiet "${SERVICES[$i]}" && st="${GREEN}running${NC}" || st="${RED}stopped${NC}"
+            prof=$(sed -n 's/^Description=.*\[profile: \([^]]*\)\].*/\1/p' "/etc/systemd/system/${SERVICES[$i]}" 2>/dev/null | head -1)
+            if [ -n "$prof" ]; then
+                echo -e "    $((i+1)))  ${SERVICES[$i]}   [${st}]   ${DIM}(profile: ${prof})${NC}"
+            else
+                echo -e "    $((i+1)))  ${SERVICES[$i]}   [${st}]"
+            fi
+        done
+        echo "    a)  Apply to ALL installed services"
+        echo ""
+        ask IDX "Select service number (or a)" "1"
+        if [ "${IDX,,}" = "a" ]; then
+            TARGETS=("${SERVICES[@]}")
+        else
+            if ! [[ "$IDX" =~ ^[0-9]{1,9}$ ]] || (( 10#$IDX < 1 || 10#$IDX > ${#SERVICES[@]} )); then
+                warn "Invalid selection."
+                return 1
+            fi
+            IDX=$((10#$IDX))
+            TARGETS=("${SERVICES[$((IDX-1))]}")
+        fi
+    fi
+
+    if [ -f "${SYSCTL_TUNING_FILE}" ]; then
+        cp -p "${SYSCTL_TUNING_FILE}" "${SYSCTL_TUNING_FILE}.bak" 2>/dev/null || true
+    fi
+
+    TRANSPORT=""
+    ask_tuning_profile
+
+    for svc_unit in "${TARGETS[@]}"; do
+        apply_tuning_to_existing_service "$svc_unit"
+    done
 }
 
 edit_config() {
@@ -3596,6 +3953,7 @@ show_menu() {
     echo "    3)  Service Status"
     echo "    4)  Service Control"
     echo "    5)  Edit Config"
+    echo "   11)  Change Tuning Profile"
     echo ""
     echo -e "  ${BOLD}Logs${NC}"
     echo "    6)  Recent Logs"
@@ -3636,16 +3994,17 @@ while true; do
     show_menu
 
     case "$CHOICE" in
-        1)  run_action install_server  ;;
-        2)  run_action install_client  ;;
-        3)  run_action show_status     ;;
-        4)  run_action service_control ;;
-        5)  run_action edit_config     ;;
-        6)  run_action show_logs       ;;
-        7)  run_action show_logs_live  ;;
-        8)  run_action uninstall       ;;
-        9)  run_action update_launcher ;;
-        10) run_action linktest_menu   ;;
+        1)  run_action install_server        ;;
+        2)  run_action install_client        ;;
+        3)  run_action show_status           ;;
+        4)  run_action service_control       ;;
+        5)  run_action edit_config           ;;
+        6)  run_action show_logs             ;;
+        7)  run_action show_logs_live        ;;
+        8)  run_action uninstall             ;;
+        9)  run_action update_launcher       ;;
+        10) run_action linktest_menu         ;;
+        11) run_action change_tuning_profile ;;
         0)  echo -e "\n  ${CYAN}Bye.${NC}\n"; exit 0 ;;
         *)  warn "Invalid choice: ${CHOICE}" ;;
     esac
