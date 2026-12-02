@@ -2752,6 +2752,11 @@ install_service() {
         printf 'StartLimitIntervalSec=0\n\n'
         printf '[Service]\n'
         printf 'Type=simple\n'
+        if [ -n "$GUARD_SCRIPT" ]; then
+            printf 'ExecStartPre=-%s up\n' "$GUARD_SCRIPT"
+            printf 'ExecStartPost=-%s post\n' "$GUARD_SCRIPT"
+            printf 'ExecStopPost=-%s down\n' "$GUARD_SCRIPT"
+        fi
         [ -n "$SERVER_PUBLIC_IP" ]  && printf 'Environment=DC_SERVER_PUBLIC_IP=%s\n' "$SERVER_PUBLIC_IP"
         [ -n "$TUNING_GOGC" ]       && printf 'Environment=GOGC=%s\n' "$TUNING_GOGC"
         [ -n "$TUNING_GOMEMLIMIT" ] && printf 'Environment=GOMEMLIMIT=%s\n' "$TUNING_GOMEMLIMIT"
@@ -2820,6 +2825,254 @@ list_services() {
     printf '%s\n' "${found[@]}" | sort -u
 }
 
+
+# ---------------------------------------------------------------------------
+# Connection fixes: input validation, firewall ports, tun guard (iptables/MTU)
+# ---------------------------------------------------------------------------
+DC_GUARD_DIR="/usr/local/lib/daggerconnect"
+GUARD_SCRIPT=""
+
+ask_ipv4_required() {
+    local __var="$1" prompt="$2" def="${3:-}" v
+    while true; do
+        ask v "$prompt" "$def"
+        v="${v%%/*}"
+        v="$(printf '%s' "$v" | tr -d '[:space:]')"
+        if validate_ip "$v"; then
+            printf -v "$__var" '%s' "$v"
+            return 0
+        fi
+        warn "Enter a valid IPv4 address (e.g. 203.0.113.10)."
+    done
+}
+
+fix_tun_inner_addrs() {
+    while [ "$TUN_LOCAL_IP" = "$TUN_PEER_IP" ]; do
+        warn "Both real IPs are ${TUN_PEER_IP}. The peer must be the OTHER server."
+        ask_ipv4_required TUN_PEER_IP "Real IP of the other server"
+    done
+    while true; do
+        if validate_ip "$TUN_LOCAL_ADDR" && validate_ip "$TUN_REMOTE_ADDR" &&
+           [ "$TUN_LOCAL_ADDR" != "$TUN_REMOTE_ADDR" ] &&
+           [ "$TUN_LOCAL_ADDR" != "$TUN_LOCAL_IP" ] && [ "$TUN_LOCAL_ADDR" != "$TUN_PEER_IP" ] &&
+           [ "$TUN_REMOTE_ADDR" != "$TUN_LOCAL_IP" ] && [ "$TUN_REMOTE_ADDR" != "$TUN_PEER_IP" ]; then
+            break
+        fi
+        warn "TUN IPs must be two different private IPv4 addresses, not the real server IPs (e.g. 10.0.0.1 and 10.0.0.2)."
+        ask_ipv4_required TUN_LOCAL_ADDR  "TUN local IP"
+        ask_ipv4_required TUN_REMOTE_ADDR "TUN remote IP"
+    done
+    if command -v ip >/dev/null 2>&1 && ! local_has_transport_ip "$TUN_LOCAL_IP"; then
+        warn "${TUN_LOCAL_IP} is not assigned to any interface on this server."
+        warn "Raw tun profiles must listen on this server's own interface IP (see: ip -4 addr)."
+    fi
+}
+
+firewall_kind() {
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        echo ufw
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        echo firewalld
+    elif command -v iptables >/dev/null 2>&1 &&
+         iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'; then
+        echo iptables
+    else
+        echo none
+    fi
+}
+
+open_firewall_ports() {
+    local tcp="$1" udp="$2" kind p proto list failed=0
+    [ -z "${tcp}${udp}" ] && return 0
+    kind=$(firewall_kind)
+    if [ "$kind" = none ]; then
+        info "No active local firewall found. If the tunnel still fails, open these in your provider's panel:"
+        info "  TCP ${tcp:-none}   UDP ${udp:-none}"
+        return 0
+    fi
+    echo ""
+    info "Firewall ${kind} is active. Needed ports: TCP ${tcp:-none}   UDP ${udp:-none}"
+    ask FW_OPEN "Open these ports in ${kind} now? (y/n)" "y"
+    if [ "$FW_OPEN" != "y" ]; then
+        warn "Ports were not opened; the tunnel will not connect until they are."
+        return 0
+    fi
+    for proto in tcp udp; do
+        if [ "$proto" = tcp ]; then list="$tcp"; else list="$udp"; fi
+        local -a _FWP=()
+        IFS=',' read -ra _FWP <<< "$list"
+        for p in "${_FWP[@]}"; do
+            [ -z "$p" ] && continue
+            case "$kind" in
+                ufw)
+                    ufw allow "${p}/${proto}" >/dev/null 2>&1 ;;
+                firewalld)
+                    firewall-cmd -q --permanent --add-port="${p/:/-}/${proto}" 2>/dev/null
+                    firewall-cmd -q --add-port="${p/:/-}/${proto}" 2>/dev/null ;;
+                iptables)
+                    iptables -C INPUT -p "$proto" --dport "$p" -j ACCEPT 2>/dev/null ||
+                        iptables -I INPUT -p "$proto" --dport "$p" -j ACCEPT 2>/dev/null ;;
+            esac || { warn "Could not open ${p}/${proto}."; failed=1; }
+        done
+    done
+    if [ "$kind" = iptables ] && command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
+    fi
+    [ "$failed" -eq 0 ] && ok "Firewall ports opened (${kind})."
+    return 0
+}
+
+write_tun_guard() {
+    local peer="$1" prof="$2" l4="$3" dev="$4" mtu="1280"
+    GUARD_SCRIPT=""
+    if ! validate_ip "$peer"; then
+        warn "Peer IP for the tun guard is missing; iptables/MTU fixes were skipped."
+        return 0
+    fi
+    mkdir -p "$DC_GUARD_DIR" || return 0
+    GUARD_SCRIPT="${DC_GUARD_DIR}/${SERVICE_NAME}-guard.sh"
+    {
+        printf '#!/bin/bash\n'
+        printf '# Generated by DaggerConnect setup for %s\n' "$SERVICE_NAME"
+        printf 'PEER="%s"\nPROFILE="%s"\nL4="%s"\nDEV="%s"\nMTU="%s"\nTAG="dc-%s"\n' \
+            "$peer" "$prof" "$l4" "$dev" "$mtu" "$SERVICE_NAME"
+        cat <<'EOF'
+MSS=$((MTU - 40))
+rules() {
+    # Accept every packet from the peer (raw gre/ipip/bip/icmp packets are dropped by most firewalls).
+    echo "filter INPUT -s $PEER -m comment --comment $TAG -j ACCEPT"
+    # Stop the kernel from answering raw tunnel packets with ICMP unreachable.
+    echo "filter OUTPUT -d $PEER -p icmp --icmp-type destination-unreachable -m comment --comment $TAG -j DROP"
+    if [ "$PROFILE" = tcp ] && [ -n "$L4" ]; then
+        echo "filter OUTPUT -d $PEER -p tcp --sport $L4 --tcp-flags RST RST -m comment --comment $TAG -j DROP"
+        echo "filter OUTPUT -d $PEER -p tcp --dport $L4 --tcp-flags RST RST -m comment --comment $TAG -j DROP"
+    fi
+    if [ -n "$DEV" ]; then
+        # Clamp TCP MSS inside the tunnel so large packets are not silently dropped.
+        echo "mangle POSTROUTING -o $DEV -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss $((MSS + 1)):65535 -m comment --comment $TAG -j TCPMSS --set-mss $MSS"
+        echo "mangle PREROUTING -i $DEV -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss $((MSS + 1)):65535 -m comment --comment $TAG -j TCPMSS --set-mss $MSS"
+    fi
+}
+fw_down() {
+    command -v iptables >/dev/null 2>&1 || return 0
+    rules | while read -r table chain spec; do
+        while iptables -w -t "$table" -D "$chain" $spec 2>/dev/null; do :; done
+    done
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd -q --remove-rich-rule="rule family=ipv4 source address=$PEER accept" 2>/dev/null
+    fi
+}
+fw_up() {
+    sysctl -q -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1
+    command -v iptables >/dev/null 2>&1 || return 0
+    fw_down
+    rules | while read -r table chain spec; do
+        iptables -w -t "$table" -I "$chain" 1 $spec 2>/dev/null || echo "guard: rule failed: $table $chain $spec" >&2
+    done
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd -q --add-rich-rule="rule family=ipv4 source address=$PEER accept" 2>/dev/null
+    fi
+}
+set_mtu() {
+    [ -n "$DEV" ] || return 0
+    local i
+    for i in $(seq 1 20); do
+        if ip link show "$DEV" >/dev/null 2>&1; then
+            local cur
+            cur=$(cat "/sys/class/net/$DEV/mtu" 2>/dev/null || echo 0)
+            # Only lower the MTU; never raise a smaller value chosen by the tunnel itself.
+            if [ "${cur:-0}" -gt "$MTU" ]; then
+                ip link set dev "$DEV" mtu "$MTU" 2>/dev/null
+            fi
+            return 0
+        fi
+        sleep 1
+    done
+}
+case "$1" in
+    up)   fw_up ;;
+    down) fw_down ;;
+    post) set_mtu >/dev/null 2>&1 & ;;
+esac
+exit 0
+EOF
+    } > "$GUARD_SCRIPT"
+    chmod 0755 "$GUARD_SCRIPT"
+    ok "Tun guard installed: ${GUARD_SCRIPT}  (peer ${peer}, MTU ${mtu})"
+}
+
+prepare_tunnel_host() {
+    GUARD_SCRIPT=""
+    local plan tr tcp_ports udp_ports peer prof l4 dev mode nmaps
+    plan=$(python3 - "$CONFIG" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+mode = d.get("mode", ""); tr = d.get("transport", "")
+tcp, udp = [], []
+def lane(p): return p + 256 if p + 256 <= 65535 else p - 257
+def port_of(a):
+    try: return int(str(a).rsplit(":", 1)[1])
+    except Exception: return None
+lst = d.get("listeners") or []
+first = lst[0] if lst and isinstance(lst[0], dict) else {}
+p = port_of(first.get("addr", ""))
+maps = first.get("maps") or []
+if mode == "server":
+    for m in maps:
+        b = port_of(m.get("bind", "")); t = m.get("type", "tcp")
+        if b:
+            if t in ("tcp", "both"): tcp.append(str(b))
+            if t in ("udp", "both"): udp.append(str(b))
+    if p:
+        if tr in ("tcp", "ws", "wss", "http", "https"):
+            tcp.append(str(p))
+        elif tr in ("xhttp", "xhttps"):
+            if not ((d.get("xhttp") or {}).get("cdn") or {}).get("enabled"):
+                tcp.append(str(p))
+        elif tr in ("quantum", "nova"):
+            tcp += ["%d:%d" % (p, min(p + 255, 65535)), str(lane(p))]
+        elif tr == "quantum+":
+            k = p + 10000 if p + 10000 <= 65535 else p - 1000
+            udp += [str(p), str(k)]; tcp.append(str(lane(p)))
+        elif tr == "dc6":
+            tcp.append(str(p)); udp.append(str(p))
+else:
+    x = d.get("xhttp") or {}
+    if (x.get("cdn") or {}).get("enabled"):
+        o = port_of(x["cdn"].get("origin_bind", "0.0.0.0:2053"))
+        if o: tcp.append(str(o))
+    if tr == "nova":
+        q = port_of(((d.get("paths") or [{}])[0]).get("addr", ""))
+        if q: tcp.append(str(lane(q)))
+peer = prof = l4 = dev = ""
+if tr == "tun":
+    ipx = d.get("ipx") or {}
+    peer = ipx.get("dst_ip", ""); prof = ipx.get("profile", "")
+    l4 = str(ipx.get("l4_port", "") or "")
+    dev = (d.get("tun") or {}).get("name", "")
+    tcp.append(str(lane(int(l4) if l4 else 2053)))
+    if prof == "tcp" and l4: tcp.append(l4)
+    if prof == "udp" and l4: udp.append(l4)
+dedup = lambda l: ",".join(dict.fromkeys(l))
+for v in (tr, dedup(tcp), dedup(udp), peer, prof, l4, dev, mode, len(maps)):
+    print(v)
+PY
+    ) || { warn "Could not read ${CONFIG}; firewall step skipped."; return 0; }
+    {
+        read -r tr; read -r tcp_ports; read -r udp_ports; read -r peer
+        read -r prof; read -r l4; read -r dev; read -r mode; read -r nmaps
+    } <<< "$plan"
+
+    if [ "$mode" = server ] && [ "${nmaps:-0}" = "0" ]; then
+        warn "No port mappings: the tunnel can connect, but no port is forwarded through it."
+    fi
+    open_firewall_ports "$tcp_ports" "$udp_ports"
+    if [ "$tr" = tun ]; then
+        write_tun_guard "$peer" "$prof" "$l4" "$dev"
+    fi
+    return 0
+}
+
 install_server() {
     hr "Install Server"
     ensure_launcher false
@@ -2874,13 +3127,14 @@ install_server() {
             ask_tun_encapsulation
             echo ""
             _DEFAULT_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1)
-            ask TUN_LOCAL_IP "Server real IP" "${_DEFAULT_IP}"
-            ask_required TUN_PEER_IP "Client real IP"
+            ask_ipv4_required TUN_LOCAL_IP "Server real IP" "${_DEFAULT_IP}"
+            ask_ipv4_required TUN_PEER_IP "Client real IP"
             echo ""
             ask_required TUN_LOCAL_ADDR  "TUN local IP   (server side, any IP, e.g. 10.0.0.1)"
             ask_required TUN_REMOTE_ADDR "TUN remote IP  (client side, any IP, e.g. 10.0.0.2)"
             TUN_LOCAL_ADDR="$(echo "$TUN_LOCAL_ADDR" | cut -d/ -f1)"
             TUN_REMOTE_ADDR="$(echo "$TUN_REMOTE_ADDR" | cut -d/ -f1)"
+            fix_tun_inner_addrs
             echo ""
             ask TUN_IFACE "Network interface  (leave empty for auto-detect)" ""
             ask_tun_liveness
@@ -2940,6 +3194,7 @@ install_server() {
     chmod 0600 "$CONFIG"
     ok "Config written: ${CONFIG}"
 
+    prepare_tunnel_host
     install_service
     start_service
 
@@ -3106,13 +3361,14 @@ install_client() {
             ask_tun_encapsulation
             echo ""
             _DEFAULT_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1)
-            ask TUN_LOCAL_IP "Client real IP" "${_DEFAULT_IP}"
-            ask_required TUN_PEER_IP "Server real IP"
+            ask_ipv4_required TUN_LOCAL_IP "Client real IP" "${_DEFAULT_IP}"
+            ask_ipv4_required TUN_PEER_IP "Server real IP"
             echo ""
             ask_required TUN_LOCAL_ADDR  "TUN local IP   (client side, any IP, e.g. 10.0.0.2)"
             ask_required TUN_REMOTE_ADDR "TUN remote IP  (server side, any IP, e.g. 10.0.0.1)"
             TUN_LOCAL_ADDR="$(echo "$TUN_LOCAL_ADDR" | cut -d/ -f1)"
             TUN_REMOTE_ADDR="$(echo "$TUN_REMOTE_ADDR" | cut -d/ -f1)"
+            fix_tun_inner_addrs
             echo ""
             ask TUN_IFACE "Network interface  (leave empty for auto-detect)" ""
             ask_tun_liveness
@@ -3166,6 +3422,7 @@ install_client() {
     chmod 0600 "$CONFIG"
     ok "Config written: ${CONFIG}"
 
+    prepare_tunnel_host
     install_service
     start_service
 
@@ -3287,6 +3544,7 @@ uninstall() {
         systemctl stop    "$svc_name" 2>/dev/null || true
         systemctl disable "$svc_name" 2>/dev/null || true
         rm -f "/etc/systemd/system/${svc_name}.service" "/etc/systemd/system/${svc_name}.service.bak"
+        rm -f "${DC_GUARD_DIR}/${svc_name}-guard.sh"
         cfg_json="${CONFIG_DIR}/${svc_name}.json"
         cfg_yaml="${CONFIG_DIR}/${svc_name}.yaml"
         [ -f "$cfg_json" ] && rm -f "$cfg_json" && ok "Removed config: ${cfg_json}"
