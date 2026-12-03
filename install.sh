@@ -1,57 +1,53 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ----------------------------------------------------------------------------
-# DaggerConnect 5.0.0 - automatic installer
-# This script downloads the release zip, extracts it, and runs the bundled
-# install.sh with root privileges.
-#
-# Usage:
-#   curl -fsSL <raw URL of this file> | sudo bash
-#   or:
-#   chmod +x install.sh && sudo ./install.sh
-# ----------------------------------------------------------------------------
-
-RELEASE_URL="https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-5.0.0.zip"
+URL="https://github.com/parhampahlevann/dagger5.0/releases/download/v5.0/DaggerConnect-5.0.0.zip"
 ZIP_NAME="DaggerConnect-5.0.0.zip"
-EXTRACT_DIR="DaggerConnect-5.0.0"
+DIR_NAME="DaggerConnect-5.0.0"
 
-log() { echo -e "\033[1;32m==>\033[0m $*"; }
-err() { echo -e "\033[1;31mError:\033[0m $*" >&2; }
-
+SUDO=""
 if [[ $EUID -ne 0 ]]; then
-    err "This script needs root privileges. Run it with sudo:  sudo bash install.sh"
+    if command -v sudo >/dev/null 2>&1; then
+        SUDO="sudo"
+    else
+        echo "Error: Please run as root or install sudo." >&2
+        exit 1
+    fi
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+MISSING_PKGS=()
+command -v curl >/dev/null 2>&1 || MISSING_PKGS+=(curl)
+command -v unzip >/dev/null 2>&1 || MISSING_PKGS+=(unzip)
+
+if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
+    echo "Installing dependencies: ${MISSING_PKGS[*]}..."
+    $SUDO apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq "${MISSING_PKGS[@]}"
+fi
+
+echo "Downloading ${ZIP_NAME}..."
+curl -fsSL -o "${TMP_DIR}/${ZIP_NAME}" "$URL"
+
+echo "Extracting ${ZIP_NAME}..."
+unzip -qo "${TMP_DIR}/${ZIP_NAME}" -d "$TMP_DIR"
+
+if [[ -f "${TMP_DIR}/${DIR_NAME}/install.sh" ]]; then
+    cd "${TMP_DIR}/${DIR_NAME}"
+elif [[ -f "${TMP_DIR}/install.sh" ]]; then
+    cd "$TMP_DIR"
+else
+    echo "Error: install.sh not found in the archive." >&2
     exit 1
 fi
 
-WORK_DIR="$(mktemp -d /tmp/daggerconnect.XXXXXX)"
-log "Working directory: ${WORK_DIR}"
-cd "${WORK_DIR}"
+chmod +x install.sh
 
-log "Updating package lists and installing prerequisites (unzip, curl)..."
-apt-get update -y
-apt-get install -y unzip curl
-
-log "Downloading ${ZIP_NAME} ..."
-curl -fsSL -o "${ZIP_NAME}" "${RELEASE_URL}"
-
-log "Extracting archive ..."
-unzip -o "${ZIP_NAME}"
-
-if [[ ! -d "${EXTRACT_DIR}" ]]; then
-    err "Directory ${EXTRACT_DIR} was not found after extraction. Check the downloaded archive."
-    exit 1
+echo "Running DaggerConnect installer..."
+if [[ ! -t 0 && -r /dev/tty ]]; then
+    $SUDO bash install.sh < /dev/tty
+else
+    $SUDO bash install.sh
 fi
-
-cd "${EXTRACT_DIR}"
-
-if [[ ! -f "install.sh" ]]; then
-    err "install.sh was not found inside the extracted package."
-    exit 1
-fi
-
-log "Running the bundled installer (install.sh) ..."
-bash install.sh
-
-log "Installation finished successfully."
-log "Temporary directory: ${WORK_DIR} — remove it if you no longer need it:  rm -rf ${WORK_DIR}"
